@@ -82,7 +82,7 @@ def run_tests():
     print("✅ Duplicate webhook successfully blocked by Armor.")
 
     # 3. Test Rule 9: Trailing SL to Cost (+11.5 pts movement during market hours)
-    mock_mkt = datetime(2026, 11, 28, 10, 30, tzinfo=config.IST_TIMEZONE)
+    mock_mkt = config.get_now_ist().replace(hour=10, minute=30, second=0, microsecond=0)
     cost_trigger = float(getattr(config, "COST_LOCK_TRIGGER_POINTS", 11.0))
     trail_price = round(params["entry_price"] + cost_trigger + 0.5, 2)
     print(f"\n[TEST 3] Simulating Price Rally to ₹{trail_price} (+{cost_trigger + 0.5} pts)...")

@@ -4,11 +4,14 @@ Stores all paper trades, audit logs, daily stats, and debounce locks in SQLite.
 """
 
 import sqlite3
+import logging
 import os
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
 import config
+
+logger = logging.getLogger("IronBot.Database")
 
 def get_db_path() -> str:
     return os.environ.get("IRON_BOT_DB_PATH", os.path.join(os.path.dirname(__file__), "trades.db"))
@@ -108,16 +111,26 @@ def init_db():
         # High-Performance Indexes for 0ms Active Trade & Ledger Query Execution
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(trade_date);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_event_type_id ON audit_logs(event_type, id DESC);")
         try:
             cursor.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_trade ON trades(status) WHERE status = 'ACTIVE';"
             )
-        except sqlite3.IntegrityError:
-            pass  # Legacy DB with pre-existing duplicate ACTIVE rows should not prevent startup
+        except sqlite3.IntegrityError as e:
+            logger.critical(f"CRITICAL: Cannot enforce idx_one_active_trade due to existing duplicate ACTIVE rows in DB: {e}")
         
         conn.commit()
     finally:
         conn.close()
+
+
+def prune_old_audit_logs(keep_days: int = 30) -> int:
+    """Prunes audit_logs older than keep_days IST to keep DB size bounded."""
+    cutoff = (config.get_now_ist() - timedelta(days=max(1, int(keep_days)))).strftime("%Y-%m-%d 00:00:00")
+    with db_session() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM audit_logs WHERE timestamp < ?", (cutoff,))
+        return cursor.rowcount
 
 def log_event(event_type: str, details: str):
     with db_session() as conn:

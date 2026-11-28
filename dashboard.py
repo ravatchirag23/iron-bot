@@ -1947,7 +1947,7 @@ def render_dashboard_html() -> str:
                 btn.disabled = true;
             }
             try {
-                await fetch('/api/refresh_macro');
+                await postProtected('/api/refresh_macro', {});
                 await syncLiveState();
             } catch (e) {
                 console.error('Force refresh error:', e);

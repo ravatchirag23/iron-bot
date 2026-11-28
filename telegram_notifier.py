@@ -4,6 +4,8 @@ Sends instant alerts to Chirag's phone when trades trigger, trail, or close.
 """
 
 import os
+import queue
+import threading
 import urllib.request
 import urllib.parse
 import json
@@ -20,24 +22,20 @@ if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
     _ssl_ctx.check_hostname = False
     _ssl_ctx.verify_mode = ssl.CERT_NONE
 
+_ALERT_QUEUE: "queue.Queue[tuple[str, str, str]]" = queue.Queue(maxsize=256)
+_worker_lock = threading.Lock()
+_worker_started = False
+
+
 def _get_telegram_creds():
     """Dynamically resolves Telegram credentials so post-import .env updates take effect."""
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or getattr(config, "TELEGRAM_BOT_TOKEN", "") or TELEGRAM_BOT_TOKEN).strip()
     chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or getattr(config, "TELEGRAM_CHAT_ID", "") or TELEGRAM_CHAT_ID).strip()
     return token, chat_id
 
-def send_telegram_alert(message: str) -> bool:
-    """Send formatted markdown alert to Telegram. Falls back gracefully if no token configured or in test mode."""
-    print(f"\n📢 [IRON BOT ALERT]\n{message}\n" + "-"*45, flush=True)
-    
-    if os.environ.get("IRON_BOT_TEST_MODE") == "1":
-        return True
 
-    token, chat_id = _get_telegram_creds()
-    if not token or not chat_id:
-        print(f"[TELEGRAM ERROR] Missing credentials. Token: {'SET' if token else 'MISSING'}, ChatID: {'SET' if chat_id else 'MISSING'}", flush=True)
-        return False
-        
+def _dispatch_telegram_http(message: str, token: str, chat_id: str) -> bool:
+    """Performs blocking HTTP POST to Telegram Bot API on the dedicated background worker."""
     try:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {
@@ -47,7 +45,7 @@ def send_telegram_alert(message: str) -> bool:
         }
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        
+
         with urllib.request.urlopen(req, context=_ssl_ctx, timeout=10) as response:
             result = response.read().decode("utf-8")
             print(f"[TELEGRAM SUCCESS] Status: {response.status} | Result: {result}", flush=True)
@@ -63,6 +61,59 @@ def send_telegram_alert(message: str) -> bool:
     except Exception as e:
         print(f"[TELEGRAM GENERAL ERROR] {e}", flush=True)
         logger.error(f"Failed to send Telegram message: {e}")
+        return False
+
+
+def _telegram_worker_loop():
+    while True:
+        item = _ALERT_QUEUE.get()
+        try:
+            message, token, chat_id = item
+            _dispatch_telegram_http(message, token, chat_id)
+        except Exception as e:
+            logger.error(f"Telegram worker dispatch error: {e}")
+        finally:
+            _ALERT_QUEUE.task_done()
+
+
+def _ensure_worker_started():
+    global _worker_started
+    if _worker_started:
+        return
+    with _worker_lock:
+        if not _worker_started:
+            t = threading.Thread(target=_telegram_worker_loop, name="TelegramWorker", daemon=True)
+            t.start()
+            _worker_started = True
+
+
+def flush_queue(timeout: float = 5.0) -> bool:
+    """Waits briefly for queued notifications to finish draining (useful for shutdown/tests)."""
+    import time as _time
+    deadline = _time.monotonic() + max(0.0, timeout)
+    while _ALERT_QUEUE.unfinished_tasks > 0 and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    return _ALERT_QUEUE.unfinished_tasks == 0
+
+
+def send_telegram_alert(message: str) -> bool:
+    """Non-blocking alert enqueue so Telegram network latency never stalls engine locks."""
+    print(f"\n📢 [IRON BOT ALERT]\n{message}\n" + "-"*45, flush=True)
+    
+    if os.environ.get("IRON_BOT_TEST_MODE") == "1":
+        return True
+
+    token, chat_id = _get_telegram_creds()
+    if not token or not chat_id:
+        print(f"[TELEGRAM ERROR] Missing credentials. Token: {'SET' if token else 'MISSING'}, ChatID: {'SET' if chat_id else 'MISSING'}", flush=True)
+        return False
+
+    _ensure_worker_started()
+    try:
+        _ALERT_QUEUE.put_nowait((message, token, chat_id))
+        return True
+    except queue.Full:
+        logger.warning("Telegram alert queue full; dropping oldest/overflow notification to avoid blocking engine lock.")
         return False
 
 def notify_entry(symbol: str, signal_type: str, entry_price: float, sl_price: float, target_price: float, quantity: int, oi_advisory: str = "", is_runner: bool = False):

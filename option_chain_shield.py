@@ -7,13 +7,16 @@ Zero hard dependencies. Graceful fallback on network timeout/403.
 
 import time
 import logging
+import math
 import urllib.request
 import json
 import ssl
+from datetime import datetime
 from typing import Dict, Any, Optional, Tuple
 
 import os
 import threading
+import config
 
 logger = logging.getLogger("IronBot.OptionShield")
 
@@ -24,8 +27,22 @@ if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
 
 CACHE_TTL_SECONDS = 60 # 1 minute cache for real tick updates
 _snapshot_lock = threading.Lock()
+_fetch_lock = threading.Lock()
 _cached_data = None
 _last_fetch_time = 0.0
+
+
+def _parse_upstream_ts(ts_raw: Any) -> Optional[float]:
+    if not ts_raw or not isinstance(ts_raw, str):
+        return None
+    clean = ts_raw.strip()
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d-%b-%Y %H:%M"):
+        try:
+            dt = datetime.strptime(clean, fmt).replace(tzinfo=config.IST_TIMEZONE)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
 
 def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
     """
@@ -42,7 +59,20 @@ def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
             data = json.loads(resp.read().decode("utf-8"))
         
         records = data.get("records") or {}
-        underlying = float(records.get("underlyingValue") or 25050.0)
+        raw_underlying = records.get("underlyingValue")
+        if raw_underlying is None:
+            logger.warning("Option chain response missing underlyingValue; rejecting payload instead of fabricating spot.")
+            return None
+        try:
+            underlying = float(raw_underlying)
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid non-numeric underlyingValue in option chain: {raw_underlying!r}")
+            return None
+        if not math.isfinite(underlying) or underlying <= 0.0:
+            logger.warning(f"Invalid non-positive/non-finite underlyingValue: {underlying}")
+            return None
+
+        upstream_ts = _parse_upstream_ts(records.get("timestamp"))
         expiry_dates = records.get("expiryDates") or []
         if not expiry_dates:
             return None
@@ -121,6 +151,7 @@ def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
             "total_put_oi": total_put_oi,
             "pcr": pcr,
             "sentiment": "🟢 BULLISH (Put Support)" if pcr >= 1.05 else ("🔴 BEARISH (Call Resistance)" if pcr <= 0.85 else "⚪ BALANCED"),
+            "upstream_ts": upstream_ts,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
         }
     except Exception as e:
@@ -184,22 +215,24 @@ def _build_strike_quote(snapshot: Dict[str, Any], target_strike: int, is_call: b
 
 
 def get_option_quote_by_strike(
-    target_strike: int, is_call: bool, spot_price: float = 25050.0, max_age: float = None
+    target_strike: int, is_call: bool, spot_price: float = 25050.0, max_age: float = None, expected_spot: Optional[float] = None
 ) -> Dict[str, Any]:
     """
     Returns real live option quote for a SPECIFIC held strike (e.g. 25200PE or 25100CE).
     Guarantees exact position tracking and eliminates floating ATM strike leak.
     """
-    snapshot = get_oi_snapshot(spot_price, max_age=max_age)
+    snapshot = get_oi_snapshot(spot_price, max_age=max_age, expected_spot=expected_spot)
     return _build_strike_quote(snapshot, target_strike, is_call)
 
 
-def get_real_option_quote(spot_price: float, is_call: bool, max_age: float = None) -> Dict[str, Any]:
+def get_real_option_quote(
+    spot_price: float, is_call: bool, max_age: float = None, expected_spot: Optional[float] = None
+) -> Dict[str, Any]:
     """
     Returns real live option quote for ATM strike including exact live tick LTP, Ask, Bid, Delta, and Expiry.
     """
     atm_strike = int(round(float(spot_price) / 50.0) * 50)
-    snapshot = get_oi_snapshot(spot_price, max_age=max_age)
+    snapshot = get_oi_snapshot(spot_price, max_age=max_age, expected_spot=expected_spot)
     # Tolerate partial OI-only unit-test mocks that omit strikes and simulation metadata in test mode
     if (
         os.environ.get("IRON_BOT_TEST_MODE") == "1"
@@ -286,8 +319,53 @@ def get_simulated_live_oi_structure(spot_price: float = 25050.0) -> Dict[str, An
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
     }
 
-def get_oi_snapshot(spot_price: float = 25050.0, max_age: float = None) -> Dict[str, Any]:
-    """Returns cached or fresh Option Chain snapshot with thread-safety and freshness metadata."""
+def _finalize_snapshot(
+    snap: Dict[str, Any],
+    now: float,
+    age: float,
+    stale_limit: float,
+    expected_spot: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Computes effective staleness from fetch age, market-hours upstream timestamp, and scanner spot cross-check."""
+    is_sim = bool(snap.get("is_simulated", False))
+    is_stale = bool(age > stale_limit)
+
+    upstream_ts = snap.get("upstream_ts")
+    if upstream_ts is not None and not is_sim:
+        try:
+            now_ist = config.get_now_ist()
+            t_now = now_ist.time()
+            # Only flag upstream clock lag during active NSE market hours (09:15-15:30 IST)
+            if datetime.strptime("09:15", "%H:%M").time() <= t_now <= datetime.strptime("15:30", "%H:%M").time():
+                upstream_limit = max(stale_limit, float(getattr(config, "MAX_UPSTREAM_AGE_SECONDS", 60.0)))
+                upstream_age = max(0.0, now - float(upstream_ts))
+                if upstream_age > upstream_limit:
+                    logger.warning(f"Upstream option chain timestamp stale ({upstream_age:.1f}s > {upstream_limit:.0f}s)")
+                    is_stale = True
+        except Exception:
+            pass
+
+    if expected_spot is not None and float(expected_spot) > 0.0 and not is_sim:
+        snap_spot = float(snap.get("spot") or 0.0)
+        max_mismatch = float(getattr(config, "MAX_SPOT_MISMATCH_POINTS", 40.0))
+        if snap_spot > 0.0 and abs(snap_spot - float(expected_spot)) >= max_mismatch:
+            logger.warning(
+                f"Option chain spot mismatch vs live scanner: chain={snap_spot:.1f}, scanner={float(expected_spot):.1f} "
+                f"(diff={abs(snap_spot - float(expected_spot)):.1f} >= {max_mismatch:.0f}) -> marking stale"
+            )
+            is_stale = True
+
+    return {
+        **snap,
+        "age_seconds": round(max(0.0, age), 2),
+        "is_stale": is_stale,
+    }
+
+
+def get_oi_snapshot(
+    spot_price: float = 25050.0, max_age: float = None, expected_spot: Optional[float] = None
+) -> Dict[str, Any]:
+    """Returns cached or fresh Option Chain snapshot without holding _snapshot_lock across network I/O."""
     if os.environ.get("IRON_BOT_TEST_MODE") == "1":
         sim = get_simulated_live_oi_structure(spot_price)
         sim.setdefault("spot", float(spot_price))
@@ -297,66 +375,70 @@ def get_oi_snapshot(spot_price: float = 25050.0, max_age: float = None) -> Dict[
         return sim
 
     global _cached_data, _last_fetch_time
-    now = time.time()
     try:
-        import config
         default_stale = float(getattr(config, "MAX_QUOTE_AGE_SECONDS", 20.0))
     except Exception:
         default_stale = 20.0
     ttl = float(max_age) if max_age is not None else float(CACHE_TTL_SECONDS)
-    stale_limit = float(max_age) if max_age is not None else default_stale
+    # stale_limit is governed strictly by MAX_QUOTE_AGE_SECONDS (never shrunk to short refresh ttl like 5s)
+    stale_limit = default_stale
+
+    def _cache_hit_unlocked(now_ts: float) -> Optional[Dict[str, Any]]:
+        if not _cached_data:
+            return None
+        sim_drifted = bool(
+            _cached_data.get("is_simulated", False)
+            and abs(float(_cached_data.get("spot") or spot_price) - float(spot_price)) > 25.0
+        )
+        if not sim_drifted and (now_ts - _last_fetch_time) < ttl:
+            return _cached_data
+        return None
 
     with _snapshot_lock:
         now = time.time()
-        sim_drifted = bool(
-            _cached_data
-            and _cached_data.get("is_simulated", False)
-            and abs(float(_cached_data.get("spot") or spot_price) - float(spot_price)) > 25.0
-        )
-        if _cached_data and not sim_drifted and (now - _last_fetch_time) < ttl:
-            age = round(max(0.0, now - _last_fetch_time), 2)
-            return {
-                **_cached_data,
-                "age_seconds": age,
-                "is_stale": bool(age > stale_limit),
-            }
+        hit = _cache_hit_unlocked(now)
+        if hit is not None:
+            return _finalize_snapshot(hit, now, now - _last_fetch_time, stale_limit, expected_spot=expected_spot)
+
+    # Acquire fetch lock separately so readers never block behind 4s network timeouts
+    with _fetch_lock:
+        with _snapshot_lock:
+            now = time.time()
+            hit = _cache_hit_unlocked(now)
+            if hit is not None:
+                return _finalize_snapshot(hit, now, now - _last_fetch_time, stale_limit, expected_spot=expected_spot)
 
         try:
-            # First attempt: Real Live NSE Option Chain feed
+            # First attempt: Real Live NSE Option Chain feed (no _snapshot_lock held!)
             live = fetch_live_nse_option_chain()
+            now_after = time.time()
             if live:
                 live.setdefault("is_simulated", False)
-                live.setdefault("fetched_at", now)
-                _cached_data = live
-                _last_fetch_time = now
-                return {
-                    **_cached_data,
-                    "age_seconds": 0.0,
-                    "is_stale": False,
-                }
+                live.setdefault("fetched_at", now_after)
+                with _snapshot_lock:
+                    _cached_data = live
+                    _last_fetch_time = now_after
+                    snap_copy = dict(_cached_data)
+                return _finalize_snapshot(snap_copy, now_after, 0.0, stale_limit, expected_spot=expected_spot)
 
-            # If live fetch failed/timed out, reuse prior live cached data (< 300s old) with explicit age
-            if _cached_data and not _cached_data.get("is_simulated", False) and (now - _last_fetch_time) < 300.0:
-                age = round(max(0.0, now - _last_fetch_time), 2)
-                logger.info(f"Reusing cached live option chain data (age={age}s) during transient network timeout")
-                return {
-                    **_cached_data,
-                    "age_seconds": age,
-                    "is_stale": bool(age > stale_limit),
-                }
+            # Reuse prior live cached data (< 300s old) with accurate age vs MAX_QUOTE_AGE_SECONDS
+            with _snapshot_lock:
+                if _cached_data and not _cached_data.get("is_simulated", False) and (now_after - _last_fetch_time) < 300.0:
+                    age = max(0.0, now_after - _last_fetch_time)
+                    logger.info(f"Reusing cached live option chain data (age={age:.2f}s) during transient network timeout")
+                    snap_copy = dict(_cached_data)
+                    return _finalize_snapshot(snap_copy, now_after, age, stale_limit, expected_spot=expected_spot)
 
             # Fallback: Structural mathematical model (explicitly flagged is_simulated=True)
             sim = get_simulated_live_oi_structure(spot_price)
             sim.setdefault("spot", float(spot_price))
             sim["is_simulated"] = True
-            sim["fetched_at"] = now
-            _cached_data = sim
-            _last_fetch_time = now
-            return {
-                **_cached_data,
-                "age_seconds": 0.0,
-                "is_stale": False,
-            }
+            sim["fetched_at"] = now_after
+            with _snapshot_lock:
+                _cached_data = sim
+                _last_fetch_time = now_after
+                snap_copy = dict(_cached_data)
+            return _finalize_snapshot(snap_copy, now_after, 0.0, stale_limit, expected_spot=expected_spot)
         except Exception as e:
             logger.warning(f"Option shield fallback: {e}")
             return {

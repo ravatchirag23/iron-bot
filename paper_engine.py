@@ -9,6 +9,7 @@ import logging
 import re
 import sqlite3
 import math
+import os
 from typing import Dict, Any, Optional
 from datetime import datetime
 import config
@@ -346,8 +347,12 @@ class PaperTradingEngine:
         try:
             import option_chain_shield
             quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=current_spot)
+            is_test_mode = os.environ.get("IRON_BOT_TEST_MODE") == "1"
+            quote_invalid = (not is_test_mode) and (
+                bool(quote.get("is_simulated", False)) or bool(quote.get("is_stale", False)) or bool(quote.get("error"))
+            )
             ltp = float(quote.get("bid") or quote.get("ltp") or 0.0)
-            if math.isfinite(ltp) and ltp > 0.0:
+            if not quote_invalid and math.isfinite(ltp) and ltp > 0.0:
                 return round(ltp, 2)
         except Exception as e:
             logger.debug(f"Option exit quote fallback triggered for {symbol}: {e}")

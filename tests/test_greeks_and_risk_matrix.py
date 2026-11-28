@@ -25,7 +25,8 @@ import config
 import risk_manager
 import database
 
-MOCK_1015_AM = datetime(2026, 11, 28, 10, 15, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+_TODAY = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+MOCK_1015_AM = datetime(_TODAY.year, _TODAY.month, _TODAY.day, 10, 15, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
 
 
 class TestGreeksDeltaScaling(unittest.TestCase):

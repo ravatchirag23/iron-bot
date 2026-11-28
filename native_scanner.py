@@ -68,6 +68,8 @@ class NativeMarketScanner:
         self.last_candle_time = 0
         self.last_pullback_time = 0
         self.last_position = 0 # 1 = Long/CE, -1 = Short/PE
+        self.last_spot = 0.0
+        self.last_spot_ts = 0.0
         self.is_running = False
         self._last_feed_alert_ts = 0.0
 
@@ -109,9 +111,9 @@ class NativeMarketScanner:
                     continue
                 if not all(math.isfinite(v) for v in (fo, fh, fl, fc)):
                     continue
-                # If synthetic unclosed intra-bar tick (t % 300 != 0), update current candle live tick
+                # Only merge intra-bar non-grid tick into the active bar (< 300s from bar start)
                 if int(t) % 300 != 0:
-                    if candles:
+                    if candles and 0 <= (int(t) - candles[-1]["time"]) < 300:
                         candles[-1]["close"] = round(fc, 2)
                         candles[-1]["high"] = max(candles[-1]["high"], round(fh, 2))
                         candles[-1]["low"] = min(candles[-1]["low"], round(fl, 2))
@@ -358,10 +360,31 @@ class NativeMarketScanner:
         return pos_state, latest_spot, new_signal
 
     def scan_and_execute_cycle(self):
-        """Single autonomous scan cycle with atomic execution lock and feed-down retry."""
+        """Single autonomous scan cycle with atomic execution lock, DB timestamp persistence, and feed-down retry."""
+        # Recover last processed timestamps across restarts when still at initial zero
+        if self.last_candle_time == 0:
+            try:
+                saved_ct = database.get_config("scanner_last_candle_time")
+                if saved_ct:
+                    self.last_candle_time = int(saved_ct)
+            except Exception:
+                pass
+        if getattr(self, "last_pullback_time", 0) == 0:
+            try:
+                saved_pb = database.get_config("scanner_last_pullback_time")
+                if saved_pb:
+                    self.last_pullback_time = int(saved_pb)
+            except Exception:
+                pass
+
         candles = self.fetch_intraday_candles()
         if not candles:
             return
+        try:
+            self.last_spot = float(candles[-1]["close"])
+            self.last_spot_ts = time.time()
+        except Exception:
+            pass
 
         prev_candle_time = self.last_candle_time
         prev_pullback_time = getattr(self, "last_pullback_time", 0)
@@ -431,11 +454,17 @@ class NativeMarketScanner:
             except Exception as e:
                 logger.warning(f"Option shield advisory bypassed safely: {e}")
 
-            # 5. Execute via Paper Engine & Telegram Notification
+            # 5. Execute via Paper Engine, record SIGNAL_ACCEPTED debounce event, & persist bar timestamps
+            database.log_event(f"SIGNAL_ACCEPTED_{sig_type}", json.dumps(signal_data))
             trade_id = paper_engine.engine.process_entry(trade_params, oi_advisory=oi_advisory)
             if trade_id <= 0:
                 logger.warning(f"[SCANNER] Skipped duplicate entry attempt for {sig_type} (trade_id={trade_id})")
                 return
+            try:
+                database.set_config("scanner_last_candle_time", str(self.last_candle_time))
+                database.set_config("scanner_last_pullback_time", str(self.last_pullback_time))
+            except Exception as e:
+                logger.warning(f"Failed to persist scanner bar timestamps: {e}")
             logger.info(f"✅ [AUTONOMOUS TRADE EXECUTED] Trade #{trade_id} {trade_params['symbol']} @ ₹{trade_params['entry_price']}")
 
     def start_scanner_thread(self):

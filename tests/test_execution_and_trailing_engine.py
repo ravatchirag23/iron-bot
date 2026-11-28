@@ -26,7 +26,8 @@ import database
 import paper_engine
 
 TZ = ZoneInfo("Asia/Kolkata")
-MOCK_1015_AM = datetime(2026, 11, 28, 10, 15, 0, tzinfo=TZ)
+_TODAY = datetime.now(TZ).date()
+MOCK_1015_AM = datetime(_TODAY.year, _TODAY.month, _TODAY.day, 10, 15, 0, tzinfo=TZ)
 
 
 class TestOrderEntryAndFills(unittest.TestCase):
@@ -201,16 +202,17 @@ class TestStopLossAndSlippageExecution(unittest.TestCase):
         self._patcher.stop()
 
     def _entry(self, entry=200.0, sl=185.0, tp=214.0):
-        return paper_engine.engine.process_entry({
-            "signal_type": "BUY_CE",
-            "symbol": "NIFTY25200CE_SL_TEST",
-            "spot_price": 25200.0,
-            "entry_price": entry,
-            "sl_price": sl,
-            "target_price": tp,
-            "quantity": 65,
-            "is_paper": 1
-        })
+        with patch.object(config, "get_now_ist", return_value=MOCK_1015_AM):
+            return paper_engine.engine.process_entry({
+                "signal_type": "BUY_CE",
+                "symbol": "NIFTY25200CE_SL_TEST",
+                "spot_price": 25200.0,
+                "entry_price": entry,
+                "sl_price": sl,
+                "target_price": tp,
+                "quantity": 65,
+                "is_paper": 1
+            })
 
     def test_tick_above_sl_stays_active(self):
         self._entry(entry=200.0, sl=185.0)
@@ -386,16 +388,17 @@ class TestUniversalTrailingAndRunnerPromotion(unittest.TestCase):
         self._patcher.stop()
 
     def _entry(self, entry=200.0, sl=185.0, tp=214.0):
-        return paper_engine.engine.process_entry({
-            "signal_type": "BUY_CE",
-            "symbol": "NIFTY25200CE_UNIV_TRAIL_TEST",
-            "spot_price": 25200.0,
-            "entry_price": entry,
-            "sl_price": sl,
-            "target_price": tp,
-            "quantity": 65,
-            "is_paper": 1
-        })
+        with patch.object(config, "get_now_ist", return_value=MOCK_1015_AM):
+            return paper_engine.engine.process_entry({
+                "signal_type": "BUY_CE",
+                "symbol": "NIFTY25200CE_UNIV_TRAIL_TEST",
+                "spot_price": 25200.0,
+                "entry_price": entry,
+                "sl_price": sl,
+                "target_price": tp,
+                "quantity": 65,
+                "is_paper": 1
+            })
 
     def test_universal_trailing_disabled_exits_at_target(self):
         self._entry(entry=200.0, sl=185.0, tp=214.0)
@@ -640,17 +643,18 @@ class TestRatchetTrailingLeashAndReversals(unittest.TestCase):
         self._patcher.stop()
 
     def _entry_runner(self, entry=200.0, sl=185.0, tp=250.0):
-        return paper_engine.engine.process_entry({
-            "signal_type": "BUY_CE",
-            "symbol": "NIFTY25200CE_RATCHET_TEST",
-            "spot_price": 25200.0,
-            "entry_price": entry,
-            "sl_price": sl,
-            "target_price": tp,
-            "quantity": 65,
-            "is_paper": 1,
-            "is_runner": True
-        })
+        with patch.object(config, "get_now_ist", return_value=MOCK_1015_AM):
+            return paper_engine.engine.process_entry({
+                "signal_type": "BUY_CE",
+                "symbol": "NIFTY25200CE_RATCHET_TEST",
+                "spot_price": 25200.0,
+                "entry_price": entry,
+                "sl_price": sl,
+                "target_price": tp,
+                "quantity": 65,
+                "is_paper": 1,
+                "is_runner": True
+            })
 
     def test_milestone_1_soft_buffer(self):
         self._entry_runner(entry=200.0, sl=185.0)
@@ -771,7 +775,8 @@ class TestRatchetTrailingLeashAndReversals(unittest.TestCase):
 
     def test_auto_square_off_at_1515_ist(self):
         self._entry_runner(entry=200.0)
-        dt_1515 = datetime(2026, 11, 28, 15, 15, 1, tzinfo=TZ)
+        d = config.get_now_ist().date()
+        dt_1515 = datetime(d.year, d.month, d.day, 15, 15, 1, tzinfo=TZ)
         with patch.object(config, "get_now_ist", return_value=dt_1515):
             res = paper_engine.engine.update_tick(205.0)
             self.assertEqual(res["status"], "CLOSED")
@@ -779,7 +784,8 @@ class TestRatchetTrailingLeashAndReversals(unittest.TestCase):
 
     def test_auto_square_off_locks_system(self):
         self._entry_runner(entry=200.0)
-        dt_1515 = datetime(2026, 11, 28, 15, 15, 1, tzinfo=TZ)
+        d = config.get_now_ist().date()
+        dt_1515 = datetime(d.year, d.month, d.day, 15, 15, 1, tzinfo=TZ)
         with patch.object(config, "get_now_ist", return_value=dt_1515):
             paper_engine.engine.update_tick(205.0)
             stats = database.get_today_stats()
@@ -787,14 +793,16 @@ class TestRatchetTrailingLeashAndReversals(unittest.TestCase):
 
     def test_auto_square_off_clears_active_trade(self):
         self._entry_runner(entry=200.0)
-        dt_1515 = datetime(2026, 11, 28, 15, 15, 1, tzinfo=TZ)
+        d = config.get_now_ist().date()
+        dt_1515 = datetime(d.year, d.month, d.day, 15, 15, 1, tzinfo=TZ)
         with patch.object(config, "get_now_ist", return_value=dt_1515):
             paper_engine.engine.update_tick(205.0)
             self.assertIsNone(paper_engine.engine.active_trade)
 
     def test_auto_square_off_records_pnl(self):
         self._entry_runner(entry=200.0)
-        dt_1515 = datetime(2026, 11, 28, 15, 15, 1, tzinfo=TZ)
+        d = config.get_now_ist().date()
+        dt_1515 = datetime(d.year, d.month, d.day, 15, 15, 1, tzinfo=TZ)
         with patch.object(config, "get_now_ist", return_value=dt_1515):
             paper_engine.engine.update_tick(205.0)
             trade = database.get_all_trades(1)[0]

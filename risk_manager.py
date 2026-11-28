@@ -69,10 +69,14 @@ def resolve_entry_premium(signal_data: Dict[str, Any]) -> Dict[str, Any]:
 
     import option_chain_shield
     max_age = float(getattr(config, "MAX_QUOTE_AGE_SECONDS", 20.0))
+    cross_spot = float(spot) if math.isfinite(spot) and spot > 0.0 else None
     try:
-        quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age)
+        quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age, expected_spot=cross_spot)
     except TypeError:
-        quote = option_chain_shield.get_real_option_quote(spot, is_call)
+        try:
+            quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age)
+        except TypeError:
+            quote = option_chain_shield.get_real_option_quote(spot, is_call)
     if not quote:
         raise PremiumUnavailableError("Empty response from option_chain_shield")
 
@@ -254,8 +258,9 @@ def validate_signal_armor(signal_data: Dict[str, Any]) -> Tuple[bool, str]:
         return False, f"NO_LIVE_PREMIUM: {e}"
 
     est_premium = float(resolved_prem["ask"]) if resolved_prem.get("source") == "chain" else float(resolved_prem["ltp"])
-    qty = int(signal_data.get("quantity") or config.DEFAULT_LOT_SIZE)
-    required_margin = round(est_premium * qty, 2)
+    # Margin must reflect the actual lot quantity executed by calculate_trade_parameters()
+    exec_qty = int(getattr(config, "DEFAULT_LOT_SIZE", 65))
+    required_margin = round(est_premium * exec_qty, 2)
     if required_margin > wallet["available_margin"]:
         return False, f"Insufficient Wallet Capital: Required margin ₹{required_margin:,.2f} > Available margin ₹{wallet['available_margin']:,.2f} in ₹50K Account!"
 
@@ -451,19 +456,23 @@ def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
             pcr = float(snapshot.get("pcr", 1.0))
             call_wall = int(snapshot.get("call_wall_resistance", strike + 150))
             put_wall = int(snapshot.get("put_wall_support", strike - 150))
+            oi_valid = (
+                (not bool(snapshot.get("is_simulated", False)) and not bool(snapshot.get("is_stale", False)))
+                or (os.environ.get("IRON_BOT_TEST_MODE") == "1")
+            )
             
             thresh = getattr(config, "RUNNER_MACRO_THRESHOLD", 15)
             is_pullback = signal_data.get("pullback_reentry", False)
             day_open = float(signal_data.get("day_open") or 0.0)
             intraday_pts = (spot - day_open) if day_open > 0 else 0.0
 
-            # Technical & Derivatives Confluence (Local Market Reality)
-            bullish_confluence = (macro_score >= thresh and pcr >= 1.0) or \
-                                 (pcr >= 1.10 and spot >= put_wall) or \
+            # Technical & Derivatives Confluence (only trust OI metrics when snapshot is live/fresh)
+            bullish_confluence = (oi_valid and macro_score >= thresh and pcr >= 1.0) or \
+                                 (oi_valid and pcr >= 1.10 and spot >= put_wall) or \
                                  (is_pullback and intraday_pts >= 20.0)
 
-            bearish_confluence = (macro_score <= -thresh and pcr <= 1.0) or \
-                                 (pcr <= 0.88 and spot <= call_wall) or \
+            bearish_confluence = (oi_valid and macro_score <= -thresh and pcr <= 1.0) or \
+                                 (oi_valid and pcr <= 0.88 and spot <= call_wall) or \
                                  (is_pullback and intraday_pts <= -20.0)
 
             if is_call and bullish_confluence and macro_score >= -35:
@@ -480,6 +489,7 @@ def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
     # Micro-SL and Target Engineering
     # On normal days, clamp target to realistic Hit & Run (+14.0 pts) to lock high win rate (60%+)
     # On confluence runner days, preserve full dynamic Greek target (+26+ pts) for ratchet trailing
+    base_tp = target_points
     if not is_runner:
         target_points = getattr(config, "DEFAULT_TARGET_POINTS", 14.0)
 
@@ -489,6 +499,9 @@ def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
     midday_end = getattr(config, "MIDDAY_END_TIME", time(13, 15))
     if midday_start <= now_t <= midday_end:
         target_points = getattr(config, "MIDDAY_SCALP_TARGET_POINTS", 11.0)
+
+    if target_points != base_tp:
+        vix_regime = f"{vix_regime} (Active TP clamped to +{target_points:.1f}pts)"
 
     sl_price = round(ask_fill - sl_points, 2)
     target_price = round(ask_fill + target_points, 2)

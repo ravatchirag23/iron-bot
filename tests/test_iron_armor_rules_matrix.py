@@ -29,7 +29,8 @@ TZ = ZoneInfo("Asia/Kolkata")
 
 
 def make_dt(hour, minute, second=0):
-    return datetime(2026, 11, 28, hour, minute, second, tzinfo=TZ)
+    today = config.get_now_ist().date()
+    return datetime(today.year, today.month, today.day, hour, minute, second, tzinfo=TZ)
 
 
 class TestMarketHoursAndTimingRules(unittest.TestCase):

@@ -429,11 +429,13 @@ class TestHttpSecurityAndMacroDashboardExtended(IsolatedAuditTestCase):
         self.assertEqual(s2, 400)
         self.assertIn("Unrecognized", j2["reason"])
 
-    def test_handshake_includes_angel_and_dhan(self):
+    def test_handshake_requires_auth_and_includes_angel_and_dhan(self):
         with patch("dhan_connector.run_8am_handshake", return_value={"connected": False, "broker": "dhan"}), \
              patch("angel_connector.run_8am_handshake", return_value={"connected": False, "status": "DISCONNECTED"}):
-            s, j, _ = self._req("GET", "/handshake", secret=None)
-            self.assertEqual(s, 200)
+            s_unauth, _, _ = self._req("GET", "/handshake", secret=None)
+            self.assertEqual(s_unauth, 401)
+            s_ok, j, _ = self._req("GET", "/handshake", secret="s3cret")
+            self.assertEqual(s_ok, 200)
             self.assertIn("dhan", j)
             self.assertIn("angel", j)
 
@@ -638,6 +640,183 @@ class TestAdversarialDushmanRegressions(IsolatedAuditTestCase):
             t, c = telegram_notifier._get_telegram_creds()
             self.assertEqual((t, c), ("dyn_tok", "dyn_chat"))
         self.assertEqual(keep_alive_render._ctx.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_secret_redaction_and_query_stripping(self):
+        srv = webhook_server.ThreadingHTTPServer(("127.0.0.1", 0), webhook_server.WebhookHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            config.WEBHOOK_SECRET = "TOP_SECRET_999"
+            now_mkt = datetime(2026, 11, 30, 10, 30, tzinfo=config.IST_TIMEZONE)
+            with patch("config.get_now_ist", return_value=now_mkt):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/webhook?secret=TOP_SECRET_999",
+                    data=json.dumps({
+                        "signal": "BUY_CE", "spot": 25050.0, "entry_price": 200.0,
+                        "candle_range": 20.0, "secret": "TOP_SECRET_999", "webhook_secret": "TOP_SECRET_999",
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 200)
+            with database.db_session() as conn:
+                logs = [r[0] for r in conn.execute("SELECT details FROM audit_logs").fetchall()]
+            self.assertTrue(any("REDACTED" in d for d in logs))
+            self.assertFalse(any("TOP_SECRET_999" in d for d in logs))
+            self.assertEqual(webhook_server._SECRET_QUERY_RE.sub(r"\1***", "POST /webhook?key=ABC123 HTTP/1.1"), "POST /webhook?key=*** HTTP/1.1")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_fail_closed_503_when_secret_unset_and_auth_on_update_token_get(self):
+        srv = webhook_server.ThreadingHTTPServer(("127.0.0.1", 0), webhook_server.WebhookHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            config.WEBHOOK_SECRET = "s3cret"
+            req_unauth = urllib.request.Request(f"http://127.0.0.1:{port}/update_token", method="GET")
+            with self.assertRaises(urllib.error.HTTPError) as ctx_u:
+                urllib.request.urlopen(req_unauth)
+            self.assertEqual(ctx_u.exception.code, 401)
+
+            config.WEBHOOK_SECRET = ""
+            with patch.dict(os.environ, {"IRON_BOT_SECRET": ""}):
+                for ep, body in (("/reset", {}), ("/simulate", {"signal": "BUY_CE"}), ("/tick", {"price": 100.0}), ("/webhook", {"signal": "BUY_CE"})):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{ep}",
+                        data=json.dumps(body).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    self.assertEqual(ctx.exception.code, 503)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_buy_alert_with_word_close_not_hijacked_as_exit_and_exit_band_enforced(self):
+        srv = webhook_server.ThreadingHTTPServer(("127.0.0.1", 0), webhook_server.WebhookHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            config.WEBHOOK_SECRET = "s3cret"
+            now_mkt = datetime(2026, 11, 30, 10, 30, tzinfo=config.IST_TIMEZONE)
+            with patch("config.get_now_ist", return_value=now_mkt):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/webhook",
+                    data=json.dumps({
+                        "signal": "BUY CE above close 25040", "spot": 25050.0, "entry_price": 200.0, "candle_range": 20.0
+                    }).encode(),
+                    headers={"Content-Type": "application/json", "X-Iron-Secret": "s3cret"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    body = json.loads(resp.read())
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body["status"], "APPROVED_AND_EXECUTED")
+                self.assertIsNotNone(database.get_active_trade())
+
+                # EXIT alert carrying stale entry_price=50 must NOT overwrite live market bid (~205)
+                with patch("option_chain_shield.get_option_quote_by_strike", return_value={"ltp": 206.0, "bid": 205.0, "is_simulated": False, "is_stale": False}):
+                    req_exit = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/webhook",
+                        data=json.dumps({"signal": "EXIT", "entry_price": 50.0, "exit_price": 50.0}).encode(),
+                        headers={"Content-Type": "application/json", "X-Iron-Secret": "s3cret"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_exit) as resp2:
+                        exit_body = json.loads(resp2.read())
+                    self.assertEqual(exit_body["status"], "EXIT_EXECUTED")
+                    self.assertGreater(exit_body["details"]["pnl_rupees"], 0.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_telegram_queue_is_non_blocking_under_slow_http(self):
+        import telegram_notifier, time as _time
+        def slow_http(*args, **kwargs):
+            _time.sleep(0.5)
+            return True
+        os.environ["IRON_BOT_TEST_MODE"] = "0"
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}), \
+             patch.object(telegram_notifier, "_dispatch_telegram_http", side_effect=slow_http):
+            t0 = _time.monotonic()
+            ok = telegram_notifier.send_telegram_alert("Non-blocking async test")
+            elapsed = _time.monotonic() - t0
+            self.assertTrue(ok)
+            self.assertLess(elapsed, 0.25)
+            telegram_notifier.flush_queue(timeout=2.0)
+
+    def test_option_chain_stale_limit_independent_of_refresh_ttl_and_rejects_missing_spot(self):
+        os.environ["IRON_BOT_TEST_MODE"] = "0"
+        # 1. Missing underlyingValue must return None (never fabricate 25050.0)
+        bad_payload = json.dumps({"records": {"expiryDates": ["05-Dec-2026"], "data": []}}).encode()
+        class FakeResp:
+            def read(self): return bad_payload
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with patch("urllib.request.urlopen", return_value=FakeResp()):
+            self.assertIsNone(option_chain_shield.fetch_live_nse_option_chain())
+
+        # 2. Failed refresh at age=6s with max_age=5s must remain non-stale because MAX_QUOTE_AGE_SECONDS=20
+        import time as _time
+        option_chain_shield._cached_data = {
+            "spot": 25050.0, "atm_strike": 25050, "strikes": {25050: {"CE": {"lastPrice": 150.0}, "PE": {"lastPrice": 145.0}}},
+            "call_wall_resistance": 25200, "put_wall_support": 24900, "pcr": 1.0, "is_simulated": False,
+        }
+        option_chain_shield._last_fetch_time = _time.time() - 6.0
+        with patch("option_chain_shield.fetch_live_nse_option_chain", return_value=None):
+            snap = option_chain_shield.get_oi_snapshot(25050.0, max_age=5.0)
+            self.assertFalse(snap["is_stale"])
+            # Spot mismatch >= 40 pts vs live scanner spot must mark snapshot stale
+            snap_div = option_chain_shield.get_oi_snapshot(25050.0, max_age=5.0, expected_spot=25100.0)
+            self.assertTrue(snap_div["is_stale"])
+
+    def test_runner_blocks_simulated_oi_and_margin_checks_actual_lot_size(self):
+        # Spoofing quantity=1 must still require full 65-lot margin in armor check
+        with patch("database.get_wallet_stats", return_value={"is_preservation_triggered": False, "current_balance": 20000.0, "preservation_floor": 10000.0, "available_margin": 20000.0}):
+            ok, why = risk_manager.validate_signal_armor({
+                "signal": "BUY_CE", "spot": 25050.0, "entry_price": 200.0, "quantity": 1, "is_test": True
+            })
+            self.assertFalse(ok)
+            self.assertIn("Position Sizing Cap", why)
+
+        # In prod mode, synthetic/stale snapshot PCR=1.5 must NOT promote runner
+        os.environ["IRON_BOT_TEST_MODE"] = "0"
+        with patch("risk_manager.resolve_entry_premium", return_value={"ltp": 200.0, "ask": 200.6, "bid": 199.4, "delta": 0.5, "strike": 25050, "symbol": "NIFTY25050CE"}), \
+             patch("macro_radar.get_macro_sentiment", return_value={"score": 25, "vix": {"price": 14.0}}), \
+             patch("option_chain_shield.get_oi_snapshot", return_value={"pcr": 1.6, "call_wall_resistance": 25500, "put_wall_support": 24900, "is_simulated": True, "is_stale": False}):
+            params = risk_manager.calculate_trade_parameters({"signal": "BUY_CE", "spot": 25050.0})
+            self.assertFalse(params["is_runner"])
+
+    def test_scanner_persists_bar_timestamp_across_restarts_and_logs_accepted(self):
+        s1 = native_scanner.NativeMarketScanner()
+        sample_sig = {
+            "signal": "BUY_CE", "spot": 25200.0, "day_open": 25180.0,
+            "candle_open": 25190.0, "candle_high": 25205.0, "candle_low": 25185.0,
+            "candle_close": 25200.0, "candle_range": 20.0, "timestamp": 1700000600, "is_reversal": False,
+        }
+        def fake_eval(_c):
+            s1.last_candle_time = 1700000600
+            return 1, 25200.0, dict(sample_sig)
+        with patch.object(s1, "fetch_intraday_candles", return_value=[{"time": 1700000600, "open": 1, "high": 2, "low": 1, "close": 25200.0}] * 25), \
+             patch.object(s1, "evaluate_ut_bot", side_effect=fake_eval), \
+             patch("risk_manager.validate_signal_armor", return_value=(True, "APPROVED")), \
+             patch("risk_manager.calculate_trade_parameters", return_value={
+                 "signal_type": "BUY_CE", "symbol": "NIFTY25200CE", "spot_price": 25200.0,
+                 "entry_price": 200.0, "sl_price": 186.0, "target_price": 214.0, "quantity": 65, "is_runner": False,
+             }):
+            s1.scan_and_execute_cycle()
+        self.assertEqual(database.get_config("scanner_last_candle_time"), "1700000600")
+        self.assertTrue(database.is_duplicate_alert("BUY_CE", 60))
+
+        # Fresh scanner instance after simulated restart recovers last_candle_time from DB
+        s2 = native_scanner.NativeMarketScanner()
+        with patch.object(s2, "fetch_intraday_candles", return_value=[]):
+            s2.scan_and_execute_cycle()
+        self.assertEqual(s2.last_candle_time, 1700000600)
 
 
 if __name__ == "__main__":

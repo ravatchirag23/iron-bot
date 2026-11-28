@@ -10,6 +10,7 @@ import hmac
 import html as html_lib
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
@@ -32,13 +33,39 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler(os.path.join(os.path.dirname(__file__), "iron_bot.log")),
+        RotatingFileHandler(
+            os.path.join(os.path.dirname(__file__), "iron_bot.log"),
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        ),
         logging.StreamHandler()
     ]
 )
 logger = logging.getLogger("IronBot.Server")
 
 MAX_BODY_BYTES = 65536
+_SENSITIVE_KEYS = frozenset({
+    "secret", "webhook_secret", "token", "access_token",
+    "password", "api_key", "mpin", "totp_secret", "authorization"
+})
+_SECRET_QUERY_RE = re.compile(r'([?&](?:secret|key|token)=)[^&\s"]+', re.IGNORECASE)
+_EXIT_RE = re.compile(
+    r"(?:^|[^A-Z])(?:EXIT|CLOSE_POSITION|SQUARE_OFF|FORCE_EXIT|CLOSE\s+(?:ALL|POSITION|TRADE|CE|PE|BUY|SELL)|^CLOSE$)(?:$|[^A-Z])",
+    re.IGNORECASE,
+)
+
+
+def _redact_payload(obj: Any) -> Any:
+    """Recursively masks sensitive keys so secrets never land in iron_bot.log or audit_logs."""
+    if isinstance(obj, dict):
+        return {
+            k: ("***REDACTED***" if str(k).lower() in _SENSITIVE_KEYS else _redact_payload(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_payload(v) for v in obj]
+    return obj
 _glitch_state: Dict[str, Any] = {"trade_id": None, "count": 0}
 _feed_down_alert_state: Dict[str, float] = {"ts": 0.0}
 _monitor_heartbeat: Dict[str, float] = {"ts": 0.0}
@@ -121,10 +148,25 @@ def monitor_tick(active: Optional[Dict[str, Any]] = None, now_ist: Optional[date
     held_strike = int(strike_match.group(1)) if strike_match else round(entry_spot / 50.0) * 50
 
     mon_ttl = float(getattr(config, "MONITOR_QUOTE_TTL_SECONDS", 5.0))
+    scanner_spot: Optional[float] = None
     try:
-        quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=entry_spot, max_age=mon_ttl)
+        import native_scanner
+        ls = float(getattr(native_scanner.scanner, "last_spot", 0.0) or 0.0)
+        lts = float(getattr(native_scanner.scanner, "last_spot_ts", 0.0) or 0.0)
+        if ls > 0.0 and (time.time() - lts) < 90.0:
+            scanner_spot = ls
+    except Exception:
+        scanner_spot = None
+
+    try:
+        quote = option_chain_shield.get_option_quote_by_strike(
+            held_strike, is_call, spot_price=entry_spot, max_age=mon_ttl, expected_spot=scanner_spot
+        )
     except TypeError:
-        quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=entry_spot)
+        try:
+            quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=entry_spot, max_age=mon_ttl)
+        except TypeError:
+            quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=entry_spot)
 
     try:
         live_ltp = float(quote.get("ltp") or 0.0)
@@ -183,9 +225,18 @@ def monitor_tick(active: Optional[Dict[str, Any]] = None, now_ist: Optional[date
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.timeout = float(getattr(config, "HTTP_SOCKET_TIMEOUT_SECONDS", 10.0))
+        super().setup()
+
+    def log_message(self, format: str, *args):
+        msg = format % args if args else format
+        msg = _SECRET_QUERY_RE.sub(r"\1***", str(msg))
+        logger.info("%s - %s", self.address_string(), msg)
     def _send_json(self, status_code: int, data: dict):
         response = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status_code)
@@ -211,10 +262,11 @@ class WebhookHandler(BaseHTTPRequestHandler):
         return urllib.parse.parse_qs(self.path.split("?", 1)[1])
 
     def _guard(self, is_webhook: bool = False, body_payload: Optional[Dict[str, Any]] = None) -> bool:
-        """Enforces constant-time shared secret verification when IRON_BOT_SECRET / WEBHOOK_SECRET is configured."""
+        """Enforces fail-closed constant-time shared secret verification."""
         secret = str(getattr(config, "WEBHOOK_SECRET", "") or os.environ.get("IRON_BOT_SECRET", "")).strip()
         if not secret:
-            return True
+            self._send_json(503, {"error": "Service misconfigured: IRON_BOT_SECRET is required"})
+            return False
 
         provided = (
             self.headers.get("X-Iron-Secret")
@@ -259,6 +311,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             state = dashboard.get_live_dashboard_state()
             self._send_json(200, state)
         elif path == "/api/refresh_macro":
+            if not self._guard():
+                return
             data = macro_radar.get_macro_sentiment(force=True)
             self._send_json(200, data)
         elif path == "/api/candles":
@@ -289,6 +343,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             data = dhan_connector.get_connection_status()
             self._send_json(200, data)
         elif path == "/handshake":
+            if not self._guard():
+                return
             dhan_res = dhan_connector.run_8am_handshake(force=True)
             angel_res = angel_connector.run_8am_handshake(force=True)
             combined = dict(dhan_res) if isinstance(dhan_res, dict) else {}
@@ -296,6 +352,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             combined["angel"] = angel_res
             self._send_json(200, combined)
         elif path == "/update_token":
+            if not self._guard():
+                return
             self.handle_update_token_page()
         else:
             self._send_json(404, {"error": "Endpoint not found"})
@@ -369,25 +427,23 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Endpoint not found"})
 
     def handle_webhook(self, payload: dict, internal: bool = False):
-        logger.info(f"Incoming Webhook Alert: {payload}")
+        redacted = _redact_payload(payload)
+        logger.info(f"Incoming Webhook Alert: {redacted}")
 
-        raw_sig = str(
-            payload.get("signal")
-            or payload.get("message")
-            or payload.get("action")
-            or payload.get("raw_text")
-            or ""
-        ).upper()
+        action_sig = str(payload.get("signal") or payload.get("action") or "").strip().upper()
+        fallback_sig = str(payload.get("message") or payload.get("raw_text") or "").strip().upper()
+        raw_sig = action_sig or fallback_sig
 
-        # Check EXIT BEFORE direction parsing so EXIT never falls through to BUY_CE
-        is_exit_cmd = ("EXIT" in raw_sig) or ("CLOSE" in raw_sig and "CANDLE" not in raw_sig)
+        # Check EXIT ONLY via word-boundary command regex on signal/action field (prevents "above close 25040" false exits)
+        is_exit_cmd = bool(_EXIT_RE.search(raw_sig))
         if is_exit_cmd:
             with paper_engine.engine.lock:
                 active = database.get_active_trade()
                 if not active:
                     self._send_json(200, {"status": "NO_ACTIVE_TRADE", "message": "No active position to exit"})
                     return
-                raw_exit = payload.get("entry_price")
+                # Never reuse alert entry_price as exit_price; only validate explicit exit_price against live bid ±3 pts
+                raw_exit = payload.get("exit_price")
                 exit_px: Optional[float] = None
                 if raw_exit is not None:
                     try:
@@ -405,6 +461,24 @@ class WebhookHandler(BaseHTTPRequestHandler):
                             spot_hint = sh
                     except (ValueError, TypeError):
                         spot_hint = None
+
+                if exit_px is not None:
+                    try:
+                        sym = str(active.get("symbol") or "")
+                        is_call = not risk_manager._is_put_signal(sym)
+                        st_match = re.search(r"NIFTY(\d+)", sym)
+                        ref_spot = spot_hint or float(active.get("spot_price") or 25050.0)
+                        held_st = int(st_match.group(1)) if st_match else round(ref_spot / 50.0) * 50
+                        q = option_chain_shield.get_option_quote_by_strike(held_st, is_call, spot_price=ref_spot)
+                        q_bid = float(q.get("bid") or q.get("ltp") or 0.0)
+                        q_ok = q_bid > 0.0 and (os.environ.get("IRON_BOT_TEST_MODE") == "1" or not (q.get("is_simulated") or q.get("is_stale")))
+                        band = float(getattr(config, "MAX_MANUAL_EXIT_BAND_POINTS", 3.0))
+                        if q_ok and abs(exit_px - q_bid) > band:
+                            logger.warning(f"Manual exit_price ₹{exit_px} outside ±{band}pt live bid band (₹{q_bid}); resolving market quote.")
+                            exit_px = None
+                    except Exception:
+                        pass
+
                 res = paper_engine.engine.force_exit(exit_px, "MANUAL_EXIT_COMMAND", current_spot=spot_hint)
                 self._send_json(200, {"status": "EXIT_EXECUTED", "details": res})
                 return
@@ -449,11 +523,22 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 return
 
         raw_cr = payload.get("candle_range")
-        if raw_cr is None:
-            candle_range_val = 15.0
+        if raw_cr is None or raw_cr == "":
+            # Derive candle_range from high/low if provided; avoid fabricating fake 15.0 when omitted
+            c_h = payload.get("candle_high")
+            c_l = payload.get("candle_low")
+            if c_h is not None and c_l is not None:
+                try:
+                    candle_range_val = abs(float(c_h) - float(c_l))
+                    if not math.isfinite(candle_range_val):
+                        candle_range_val = None
+                except (ValueError, TypeError):
+                    candle_range_val = None
+            else:
+                candle_range_val = None
         else:
             try:
-                candle_range_val = float(raw_cr) if raw_cr != "" else 15.0
+                candle_range_val = float(raw_cr)
                 if not math.isfinite(candle_range_val):
                     raise ValueError("non-finite candle_range")
             except (ValueError, TypeError):
@@ -474,8 +559,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             "is_test": bool(payload.get("is_test", False)) if internal else False,
         }
 
-        # Log arrival without triggering self-debounce (debounce checks SIGNAL_ACCEPTED_* / SIGNAL_RECEIVED_*)
-        database.log_event(f"SIGNAL_RAW_{signal_type}", json.dumps(payload))
+        # Log arrival with secrets redacted without triggering self-debounce
+        database.log_event(f"SIGNAL_RAW_{signal_type}", json.dumps(redacted))
 
         with paper_engine.engine.lock:
             active = database.get_active_trade()
@@ -528,7 +613,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
                     logger.warning(f"Option shield advisory bypassed safely: {e}")
                     oi_advisory = ""
 
-            database.log_event(f"SIGNAL_ACCEPTED_{signal_type}", json.dumps(payload))
+            database.log_event(f"SIGNAL_ACCEPTED_{signal_type}", json.dumps(redacted))
             trade_id = paper_engine.engine.process_entry(trade_params, oi_advisory=oi_advisory)
             if trade_id <= 0:
                 self._send_json(409, {"status": "REJECTED", "reason": "Concurrent active trade blocked"})
