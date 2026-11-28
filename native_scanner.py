@@ -7,6 +7,7 @@ Runs continuously on Render Cloud, detects 3m candle close flips, and auto-execu
 
 import time
 import logging
+import math
 import os
 import urllib.request
 import json
@@ -100,21 +101,27 @@ class NativeMarketScanner:
             for i in range(len(times)):
                 t = times[i]
                 o, h, l, c = opens[i], highs[i], lows[i], closes[i]
-                if None in (o, h, l, c):
+                if None in (t, o, h, l, c):
+                    continue
+                try:
+                    fo, fh, fl, fc = float(o), float(h), float(l), float(c)
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(v) for v in (fo, fh, fl, fc)):
                     continue
                 # If synthetic unclosed intra-bar tick (t % 300 != 0), update current candle live tick
-                if t % 300 != 0:
+                if int(t) % 300 != 0:
                     if candles:
-                        candles[-1]["close"] = round(float(c), 2)
-                        candles[-1]["high"] = max(candles[-1]["high"], round(float(c), 2))
-                        candles[-1]["low"] = min(candles[-1]["low"], round(float(c), 2))
+                        candles[-1]["close"] = round(fc, 2)
+                        candles[-1]["high"] = max(candles[-1]["high"], round(fh, 2))
+                        candles[-1]["low"] = min(candles[-1]["low"], round(fl, 2))
                     continue
                 candles.append({
                     "time": int(t),
-                    "open": round(float(o), 2),
-                    "high": round(float(h), 2),
-                    "low": round(float(l), 2),
-                    "close": round(float(c), 2)
+                    "open": round(fo, 2),
+                    "high": round(fh, 2),
+                    "low": round(fl, 2),
+                    "close": round(fc, 2)
                 })
 
             return candles
@@ -227,7 +234,9 @@ class NativeMarketScanner:
         candle_timestamp = eval_candle["time"]
         day_open = _todays_open(candles_5m)
 
-        for i in range(1, n):
+        # Run state machine strictly through confirmed closed bars (eval_idx) so
+        # an unclosed forming intra-bar (n-1) never flips pos_state or corrupts pullback signals.
+        for i in range(1, eval_idx + 1):
             close = candles_5m[i]["close"]
             prev_close = candles_5m[i-1]["close"]
 

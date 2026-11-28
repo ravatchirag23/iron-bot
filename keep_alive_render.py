@@ -5,17 +5,19 @@ to prevent Render Free Tier from falling asleep (eliminates cold-start webhook d
 """
 
 import time
+import os
 import ssl
 import urllib.request
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
-URL = "https://iron-bot-yfo6.onrender.com/status"
+URL = os.environ.get("KEEP_ALIVE_URL", "https://iron-bot-yfo6.onrender.com/status")
 
 _ctx = ssl.create_default_context()
-_ctx.check_hostname = False
-_ctx.verify_mode = ssl.CERT_NONE
+if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
+    _ctx.check_hostname = False
+    _ctx.verify_mode = ssl.CERT_NONE
 
 def ping():
     try:

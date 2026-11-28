@@ -41,21 +41,21 @@ def get_current_token() -> str:
     return os.environ.get("DHAN_ACCESS_TOKEN", getattr(config, "DHAN_ACCESS_TOKEN", "")).strip()
 
 
-def _get_headers() -> Dict[str, str]:
-    """Builds authentication headers from configuration or database."""
-    client_id = os.environ.get("DHAN_CLIENT_ID", getattr(config, "DHAN_CLIENT_ID", "")).strip()
-    access_token = get_current_token()
+def _get_headers(access_token: Optional[str] = None) -> Dict[str, str]:
+    """Builds authentication headers from configuration, database, or explicit token override."""
+    client_id = (os.environ.get("DHAN_CLIENT_ID") or getattr(config, "DHAN_CLIENT_ID", "")).strip()
+    token = access_token.strip() if access_token is not None else get_current_token()
     return {
-        "access-token": access_token,
+        "access-token": token,
         "client-id": client_id,
         "Content-Type": "application/json"
     }
 
 
-def _api_get(endpoint: str, timeout: int = 5) -> Optional[Dict[str, Any]]:
+def _api_get(endpoint: str, timeout: int = 5, access_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Safe GET request wrapper with timeout and exception containment."""
     url = f"{DHAN_BASE_URL}{endpoint}"
-    headers = _get_headers()
+    headers = _get_headers(access_token=access_token)
     
     if not headers.get("access-token") or not headers.get("client-id"):
         logger.warning(f"[DHAN] Missing credentials for {endpoint}")
@@ -97,8 +97,13 @@ def _api_post(endpoint: str, payload: Dict[str, Any], timeout: int = 5) -> Optio
     return None
 
 
-def get_profile() -> Optional[Dict[str, Any]]:
+def get_profile(access_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetches user profile and token validity from Dhan."""
+    if access_token is not None:
+        try:
+            return _api_get("/profile", access_token=access_token)
+        except TypeError:
+            return _api_get("/profile")
     return _api_get("/profile")
 
 
@@ -160,7 +165,7 @@ def get_connection_status() -> Dict[str, Any]:
     return {
         "connected": False,
         "broker": "DhanHQ",
-        "client_id": getattr(config, "DHAN_CLIENT_ID", "Not Set"),
+        "client_id": (os.environ.get("DHAN_CLIENT_ID") or getattr(config, "DHAN_CLIENT_ID", "")).strip() or "Not Set",
         "token_validity": "Expired or Invalid",
         "active_segment": "N/A",
         "data_plan": "N/A",
@@ -226,18 +231,23 @@ def route_order_to_broker(trade_params: Dict[str, Any]) -> Dict[str, Any]:
 
 def update_access_token(new_token: str) -> Dict[str, Any]:
     """
-    Dynamically saves a new access token to SQLite without redeploying.
-    Immediately validates the token against the Dhan Profile API.
+    Dynamically verifies and saves a new access token to SQLite without redeploying.
+    Validates candidate token against Dhan Profile API BEFORE overwriting the stored token.
     """
-    clean_token = new_token.strip()
+    clean_token = (new_token or "").strip() if isinstance(new_token, str) else ""
     if not clean_token:
         return {"success": False, "error": "Token string is empty"}
 
-    database.set_config("DHAN_ACCESS_TOKEN", clean_token)
-    
-    # Verify immediately
-    profile = get_profile()
+    # BUG-3 fix: Verify candidate token directly BEFORE touching DB or os.environ.
+    try:
+        profile = get_profile(access_token=clean_token)
+    except TypeError:
+        profile = get_profile()
+
     if profile and "dhanClientId" in profile:
+        # Verification successful: NOW persist to database
+        database.set_config("DHAN_ACCESS_TOKEN", clean_token)
+        os.environ["DHAN_ACCESS_TOKEN"] = clean_token
         client_id = profile.get("dhanClientId")
         validity = profile.get("tokenValidity", "Unknown")
         
@@ -257,7 +267,7 @@ def update_access_token(new_token: str) -> Dict[str, Any]:
     
     return {
         "success": False,
-        "error": "Token saved to database, but Dhan API returned error on verification."
+        "error": "Token NOT saved — Dhan API returned error on verification. Original token preserved."
     }
 
 
@@ -306,7 +316,7 @@ def run_8am_handshake(force: bool = False) -> Dict[str, Any]:
                 f"🔑 *Current Validity:* `{validity}`\n"
                 "⚠️ Token will expire during market hours today!\n\n"
                 "👉 *1-Tap Quick Renew:* Click below to paste new token:\n"
-                "https://iron-bot-yfo6.onrender.com/update_token"
+                f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
             )
             telegram_notifier.send_telegram_alert(msg)
             return {"status": "EXPIRING_SOON", "validity": validity, "sufficient": False}
@@ -316,7 +326,7 @@ def run_8am_handshake(force: bool = False) -> Dict[str, Any]:
         "🚨 *8:00 AM PRE-MARKET HANDSHAKE: RED - ACTION REQUIRED*\n\n"
         "❌ DhanHQ Access Token is EXPIRED or Invalid!\n\n"
         "👉 *1-Tap Quick Renew:* Click below to paste new 24h token:\n"
-        "https://iron-bot-yfo6.onrender.com/update_token"
+        f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
     )
     telegram_notifier.send_telegram_alert(msg)
     return {"status": "DISCONNECTED", "sufficient": False}

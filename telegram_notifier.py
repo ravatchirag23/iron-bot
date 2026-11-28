@@ -10,6 +10,7 @@ import json
 import logging
 import ssl
 from typing import Optional
+import config
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
 logger = logging.getLogger("IronBot.Telegram")
@@ -19,22 +20,28 @@ if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
     _ssl_ctx.check_hostname = False
     _ssl_ctx.verify_mode = ssl.CERT_NONE
 
+def _get_telegram_creds():
+    """Dynamically resolves Telegram credentials so post-import .env updates take effect."""
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or getattr(config, "TELEGRAM_BOT_TOKEN", "") or TELEGRAM_BOT_TOKEN).strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or getattr(config, "TELEGRAM_CHAT_ID", "") or TELEGRAM_CHAT_ID).strip()
+    return token, chat_id
+
 def send_telegram_alert(message: str) -> bool:
     """Send formatted markdown alert to Telegram. Falls back gracefully if no token configured or in test mode."""
     print(f"\n📢 [IRON BOT ALERT]\n{message}\n" + "-"*45, flush=True)
     
-    import os
     if os.environ.get("IRON_BOT_TEST_MODE") == "1":
         return True
-    
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print(f"[TELEGRAM ERROR] Missing credentials. Token: {'SET' if TELEGRAM_BOT_TOKEN else 'MISSING'}, ChatID: {'SET' if TELEGRAM_CHAT_ID else 'MISSING'}", flush=True)
+
+    token, chat_id = _get_telegram_creds()
+    if not token or not chat_id:
+        print(f"[TELEGRAM ERROR] Missing credentials. Token: {'SET' if token else 'MISSING'}, ChatID: {'SET' if chat_id else 'MISSING'}", flush=True)
         return False
         
     try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {
-            "chat_id": TELEGRAM_CHAT_ID,
+            "chat_id": chat_id,
             "text": message,
             "parse_mode": "Markdown"
         }

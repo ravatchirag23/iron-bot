@@ -36,86 +36,88 @@ def db_session():
 
 def init_db():
     conn = get_connection()
-    cursor = conn.cursor()
-    
-    # 1. Trades table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        trade_date TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        signal_type TEXT NOT NULL,       -- BUY_CE or SELL_PE
-        symbol TEXT NOT NULL,            -- e.g. NIFTY23800CE
-        spot_price REAL NOT NULL,
-        entry_price REAL NOT NULL,
-        sl_price REAL NOT NULL,
-        initial_sl_price REAL,           -- Baseline entry SL before trailing updates
-        target_price REAL NOT NULL,
-        quantity INTEGER NOT NULL,
-        exit_price REAL,
-        exit_time TEXT,
-        exit_reason TEXT,                -- TARGET_HIT, SL_HIT, TIME_EXIT, TRAILING_SL_HIT
-        pnl_points REAL DEFAULT 0.0,
-        pnl_rupees REAL DEFAULT 0.0,
-        status TEXT NOT NULL,            -- ACTIVE, CLOSED
-        is_paper INTEGER DEFAULT 1
-    );
-    """)
-
-    # 2. Daily summary tracker
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS daily_tracker (
-        trade_date TEXT PRIMARY KEY,
-        trade_count INTEGER DEFAULT 0,
-        total_pnl_rupees REAL DEFAULT 0.0,
-        is_locked INTEGER DEFAULT 0,
-        lock_reason TEXT
-    );
-    """)
-
-    # 3. Audit & debounce logs
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS audit_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        details TEXT NOT NULL
-    );
-    """)
-
-    # 4. System config table (dynamic tokens & broker settings)
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS system_config (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    );
-    """)
-
-    # Safe Schema Migration for Trend Runner (is_runner column)
     try:
-        cursor.execute("ALTER TABLE trades ADD COLUMN is_runner INTEGER DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass # Column already exists
+        cursor = conn.cursor()
+        
+        # 1. Trades table
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_date TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            signal_type TEXT NOT NULL,       -- BUY_CE or SELL_PE
+            symbol TEXT NOT NULL,            -- e.g. NIFTY23800CE
+            spot_price REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            sl_price REAL NOT NULL,
+            initial_sl_price REAL,           -- Baseline entry SL before trailing updates
+            target_price REAL NOT NULL,
+            quantity INTEGER NOT NULL,
+            exit_price REAL,
+            exit_time TEXT,
+            exit_reason TEXT,                -- TARGET_HIT, SL_HIT, TIME_EXIT, TRAILING_SL_HIT
+            pnl_points REAL DEFAULT 0.0,
+            pnl_rupees REAL DEFAULT 0.0,
+            status TEXT NOT NULL,            -- ACTIVE, CLOSED
+            is_paper INTEGER DEFAULT 1
+        );
+        """)
 
-    # Safe Schema Migration for Initial SL Price tracking
-    try:
-        cursor.execute("ALTER TABLE trades ADD COLUMN initial_sl_price REAL")
-    except sqlite3.OperationalError:
-        pass # Column already exists
-    
-    # High-Performance Indexes for 0ms Active Trade & Ledger Query Execution
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(trade_date);")
-    try:
-        cursor.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_trade ON trades(status) WHERE status = 'ACTIVE';"
-        )
-    except sqlite3.IntegrityError:
-        pass  # Legacy DB with pre-existing duplicate ACTIVE rows should not prevent startup
-    
-    conn.commit()
-    conn.close()
+        # 2. Daily summary tracker
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS daily_tracker (
+            trade_date TEXT PRIMARY KEY,
+            trade_count INTEGER DEFAULT 0,
+            total_pnl_rupees REAL DEFAULT 0.0,
+            is_locked INTEGER DEFAULT 0,
+            lock_reason TEXT
+        );
+        """)
+
+        # 3. Audit & debounce logs
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            details TEXT NOT NULL
+        );
+        """)
+
+        # 4. System config table (dynamic tokens & broker settings)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS system_config (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """)
+
+        # Safe Schema Migration for Trend Runner (is_runner column)
+        try:
+            cursor.execute("ALTER TABLE trades ADD COLUMN is_runner INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass # Column already exists
+
+        # Safe Schema Migration for Initial SL Price tracking
+        try:
+            cursor.execute("ALTER TABLE trades ADD COLUMN initial_sl_price REAL")
+        except sqlite3.OperationalError:
+            pass # Column already exists
+        
+        # High-Performance Indexes for 0ms Active Trade & Ledger Query Execution
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(trade_date);")
+        try:
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_trade ON trades(status) WHERE status = 'ACTIVE';"
+            )
+        except sqlite3.IntegrityError:
+            pass  # Legacy DB with pre-existing duplicate ACTIVE rows should not prevent startup
+        
+        conn.commit()
+    finally:
+        conn.close()
 
 def log_event(event_type: str, details: str):
     with db_session() as conn:
@@ -162,6 +164,9 @@ def get_today_stats(today_str: Optional[str] = None) -> Dict[str, Any]:
             stats = {"trade_date": today_str, "trade_count": 0, "total_pnl_rupees": 0.0, "is_locked": 0, "lock_reason": ""}
         else:
             stats = dict(row)
+            stats["trade_count"] = stats.get("trade_count") or 0
+            stats["total_pnl_rupees"] = stats.get("total_pnl_rupees") or 0.0
+            stats["is_locked"] = stats.get("is_locked") or 0
         return stats
     finally:
         conn.close()
@@ -344,7 +349,7 @@ def reset_daily_limits(today_str: Optional[str] = None):
         cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
         cursor.execute("UPDATE trades SET status = 'CLOSED' WHERE status = 'ACTIVE'")
         cursor.execute("DELETE FROM system_config WHERE key IN ('max_trades_override_date', 'max_trades_override_value', 'max_loss_override_date', 'max_loss_override_value', 'max_sl_points_override', 'enable_universal_trailing')")
-        cursor.execute("DELETE FROM audit_logs")
+        cursor.execute("DELETE FROM audit_logs WHERE substr(timestamp, 1, 10) = ?", (today_str[:10],))
 
 def get_wallet_stats() -> Dict[str, Any]:
     """
@@ -372,55 +377,56 @@ def get_wallet_stats() -> Dict[str, Any]:
     conn = get_connection()
     cursor = conn.cursor()
     
-    # 1. Closed trades within current campaign window (trade_date >= start_date)
-    # Exclude dummy test dates (e.g. 2026-11-96/97/98 from unit tests)
-    cursor.execute("""
-        SELECT 
-            COUNT(*),
-            COALESCE(SUM(pnl_rupees), 0.0),
-            COALESCE(SUM(pnl_points), 0.0),
-            COALESCE(MAX(pnl_rupees), 0.0),
-            COALESCE(MIN(pnl_rupees), 0.0)
-        FROM trades 
-        WHERE status = 'CLOSED' 
-          AND trade_date >= ?
-          AND trade_date NOT LIKE '%-9_'
-    """, (start_date_str,))
-    agg = cursor.fetchone()
-    
-    trade_count = agg[0] or 0
-    realized_pnl = round(float(agg[1]), 2)
-    realized_points = round(float(agg[2]), 1)
-    best_trade = round(float(agg[3]), 2)
-    worst_trade = round(float(agg[4]), 2)
-    
-    # 2. Win / Loss stats for campaign
-    cursor.execute("""
-        SELECT 
-            COUNT(CASE WHEN pnl_rupees > 0 THEN 1 END),
-            COUNT(CASE WHEN pnl_rupees < 0 THEN 1 END)
-        FROM trades 
-        WHERE status = 'CLOSED' 
-          AND trade_date >= ?
-          AND trade_date NOT LIKE '%-9_'
-    """, (start_date_str,))
-    w_row = cursor.fetchone()
-    wins = w_row[0] or 0
-    losses = w_row[1] or 0
-    win_rate = round((wins / trade_count * 100.0), 1) if trade_count > 0 else 0.0
-    
-    # 3. Active trade margin lock
-    cursor.execute("SELECT * FROM trades WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1")
-    active = cursor.fetchone()
-    margin_used = 0.0
-    active_trade_info = None
-    if active:
-        active_trade_info = dict(active)
-        entry_px = float(active_trade_info.get("entry_price", 0.0))
-        q = int(active_trade_info.get("quantity", config.DEFAULT_LOT_SIZE))
-        margin_used = round(entry_px * q, 2)
+    try:
+        # 1. Closed trades within current campaign window (trade_date >= start_date)
+        # Exclude dummy test dates (e.g. 2026-11-96/97/98 from unit tests)
+        cursor.execute("""
+            SELECT 
+                COUNT(*),
+                COALESCE(SUM(pnl_rupees), 0.0),
+                COALESCE(SUM(pnl_points), 0.0),
+                COALESCE(MAX(pnl_rupees), 0.0),
+                COALESCE(MIN(pnl_rupees), 0.0)
+            FROM trades 
+            WHERE status = 'CLOSED' 
+              AND trade_date >= ?
+              AND trade_date NOT LIKE '%-9_'
+        """, (start_date_str,))
+        agg = cursor.fetchone()
         
-    conn.close()
+        trade_count = agg[0] or 0
+        realized_pnl = round(float(agg[1]), 2)
+        realized_points = round(float(agg[2]), 1)
+        best_trade = round(float(agg[3]), 2)
+        worst_trade = round(float(agg[4]), 2)
+        
+        # 2. Win / Loss stats for campaign
+        cursor.execute("""
+            SELECT 
+                COUNT(CASE WHEN pnl_rupees > 0 THEN 1 END),
+                COUNT(CASE WHEN pnl_rupees < 0 THEN 1 END)
+            FROM trades 
+            WHERE status = 'CLOSED' 
+              AND trade_date >= ?
+              AND trade_date NOT LIKE '%-9_'
+        """, (start_date_str,))
+        w_row = cursor.fetchone()
+        wins = w_row[0] or 0
+        losses = w_row[1] or 0
+        win_rate = round((wins / trade_count * 100.0), 1) if trade_count > 0 else 0.0
+        
+        # 3. Active trade margin lock
+        cursor.execute("SELECT * FROM trades WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1")
+        active = cursor.fetchone()
+        margin_used = 0.0
+        active_trade_info = None
+        if active:
+            active_trade_info = dict(active)
+            entry_px = float(active_trade_info.get("entry_price", 0.0))
+            q = int(active_trade_info.get("quantity", config.DEFAULT_LOT_SIZE))
+            margin_used = round(entry_px * q, 2)
+    finally:
+        conn.close()  # BUG-11 fix: always close even on exception
     
     safe_initial_capital = initial_capital if initial_capital > 0 else 100000.0
     safe_duration_days = max(1, duration_days)

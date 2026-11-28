@@ -8,6 +8,7 @@ import threading
 import logging
 import re
 import sqlite3
+import math
 from typing import Dict, Any, Optional
 from datetime import datetime
 import config
@@ -86,13 +87,13 @@ class PaperTradingEngine:
             try:
                 import angel_connector
                 angel_connector.route_order_to_broker(trade_params)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Angel broker hook skipped safely: {e}")
             try:
                 import dhan_connector
                 dhan_connector.route_order_to_broker(trade_params)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Dhan broker hook skipped safely: {e}")
             
             telegram_notifier.notify_entry(
                 symbol=trade_params["symbol"],
@@ -111,12 +112,15 @@ class PaperTradingEngine:
         stats = database.get_today_stats()
         max_trades = getattr(config, "get_max_daily_trades", lambda: config.MAX_DAILY_TRADES)()
         max_loss = getattr(config, "get_max_daily_loss", lambda: config.MAX_DAILY_LOSS_RUPEES)()
-        if stats.get("trade_count", 0) >= max_trades:
+        total_pnl = float(stats.get("total_pnl_rupees") or 0.0)
+        if not math.isfinite(total_pnl):
+            total_pnl = 0.0
+        if (stats.get("trade_count") or 0) >= max_trades:
             database.lock_system_today(f"Max daily trades limit ({max_trades}) reached")
-        elif stats.get("total_pnl_rupees", 0.0) <= -max_loss:
+        elif total_pnl <= -max_loss:
             database.lock_system_today(f"Daily loss limit (-₹{max_loss}) hit")
 
-    def update_tick(self, current_price: float) -> Optional[Dict[str, Any]]:
+    def update_tick(self, current_price: float, now_ist: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         """
         Processes price updates for the active trade.
         Checks:
@@ -125,8 +129,13 @@ class PaperTradingEngine:
         3. Tiered Trailing Profit Locks
         """
         with self.lock:
-            # Reject garbage, zero, or negative ticks from disconnected brokers/glitched websockets
-            if current_price is None or current_price <= 0.0:
+            # Reject garbage, zero, negative, NaN, or Inf ticks (BUG-1 fix)
+            try:
+                current_price = float(current_price) if current_price is not None else float("nan")
+            except (TypeError, ValueError):
+                logger.warning(f"Rejected non-numeric tick price: {current_price}")
+                return None
+            if not math.isfinite(current_price) or current_price <= 0.0:
                 logger.warning(f"Rejected invalid/zero tick price: {current_price}")
                 return None
 
@@ -143,7 +152,7 @@ class PaperTradingEngine:
             trade_id = trade["id"]
 
             gain = round(current_price - entry, 2)
-            now_ist = config.get_now_ist()
+            now_ist = now_ist or config.get_now_ist()
 
             # A. Mandatory 15:15 IST Square-Off (Gap #3: Expiry Zero Protection)
             if now_ist.time() >= config.AUTO_SQUARE_OFF_TIME:
@@ -321,8 +330,13 @@ class PaperTradingEngine:
         """
         symbol = trade.get("symbol", "")
         entry = float(trade.get("entry_price", 200.0))
-        entry_spot = float(trade.get("spot_price", fallback_spot or 25050.0))
-        current_spot = float(fallback_spot) if (fallback_spot and fallback_spot > 5000.0) else entry_spot
+        entry_spot = float(trade.get("spot_price") or 25050.0)
+        if not math.isfinite(entry_spot):
+            entry_spot = 25050.0
+        if fallback_spot is not None and math.isfinite(float(fallback_spot)) and float(fallback_spot) > 5000.0:
+            current_spot = float(fallback_spot)
+        else:
+            current_spot = entry_spot
         is_call = not bool(re.search(r"\d+PE|(?:^|[^A-Z])(PE|PUT)(?:$|[^A-Z])", symbol.upper()))
         
         # Extract held strike
@@ -333,16 +347,16 @@ class PaperTradingEngine:
             import option_chain_shield
             quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=current_spot)
             ltp = float(quote.get("bid") or quote.get("ltp") or 0.0)
-            if ltp > 0.0:
+            if math.isfinite(ltp) and ltp > 0.0:
                 return round(ltp, 2)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"Option exit quote fallback triggered for {symbol}: {e}")
             
         # Delta-adjusted fallback estimate (0.50 delta for ATM)
         delta = 0.50 if is_call else -0.50
         spot_chg = current_spot - entry_spot
         est = round(max(1.0, entry + (delta * spot_chg) - config.BID_ASK_FRICTION_POINTS), 2)
-        return est
+        return est if math.isfinite(est) else round(max(1.0, entry), 2)
 
     def force_exit(self, exit_price: Optional[float] = None, reason: str = "MANUAL_EXIT", current_spot: Optional[float] = None) -> Dict[str, Any]:
         """Force exits active trade with automatic spot-vs-option sanity validation."""
@@ -355,11 +369,32 @@ class PaperTradingEngine:
             entry = float(trade["entry_price"])
             qty = int(trade["quantity"])
 
-            # Sanity Guardrail: If exit_price is accidentally passed as spot price (> 5000),
-            # non-positive (<= 0), or omitted, automatically resolve real option quote or delta estimate!
-            if exit_price is None or exit_price > 5000.0 or exit_price <= 0.0:
-                fallback_spot = current_spot if current_spot is not None else exit_price
+            # Sanity Guardrail: Reject NaN/Inf/spot (>5000)/non-positive exit_price and resolve cleanly
+            valid_exit: Optional[float] = None
+            if exit_price is not None:
+                try:
+                    cand = float(exit_price)
+                    if math.isfinite(cand) and 0.0 < cand <= 5000.0:
+                        valid_exit = cand
+                except (TypeError, ValueError):
+                    valid_exit = None
+
+            safe_spot: Optional[float] = None
+            if current_spot is not None:
+                try:
+                    cs = float(current_spot)
+                    if math.isfinite(cs) and cs > 0.0:
+                        safe_spot = cs
+                except (TypeError, ValueError):
+                    safe_spot = None
+
+            if valid_exit is None:
+                fallback_spot = safe_spot if safe_spot is not None else (
+                    float(exit_price) if (exit_price is not None and isinstance(exit_price, (int, float)) and math.isfinite(float(exit_price))) else None
+                )
                 exit_price = self._resolve_option_exit_price(trade, fallback_spot=fallback_spot)
+            else:
+                exit_price = valid_exit
                 
             exit_price = round(exit_price, 2)
             pnl_pts = round(exit_price - entry, 2)

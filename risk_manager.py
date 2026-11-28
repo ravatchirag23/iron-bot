@@ -6,6 +6,7 @@ Validates every incoming webhook before any order can be processed.
 from datetime import datetime, time
 from typing import Tuple, Dict, Any, Optional
 import logging
+import math
 import os
 import re
 import config
@@ -122,6 +123,32 @@ def validate_signal_armor(signal_data: Dict[str, Any]) -> Tuple[bool, str]:
     """
     now = config.get_now_ist()
     current_time = now.time()
+
+    # 0. Boundary Guards: validate signal type & reject NaN/Inf/non-numeric fields
+    if not isinstance(signal_data, dict):
+        return False, "REJECTED: Signal payload must be a JSON object"
+
+    raw_sig_val = signal_data.get("signal")
+    if not isinstance(raw_sig_val, str) or not raw_sig_val.strip():
+        return False, "REJECTED: Missing or invalid signal direction"
+
+    for num_field in ("spot", "entry_price", "candle_range", "day_open", "candle_high", "candle_low", "candle_close", "atr"):
+        _raw_v = signal_data.get(num_field)
+        if _raw_v is not None:
+            try:
+                if not math.isfinite(float(_raw_v)):
+                    return False, f"REJECTED: Non-finite {num_field} in signal"
+            except (TypeError, ValueError):
+                return False, f"REJECTED: Non-numeric {num_field} in signal"
+
+    _qty_raw = signal_data.get("quantity")
+    if _qty_raw is not None:
+        try:
+            _qty_val = int(_qty_raw)
+        except (TypeError, ValueError):
+            return False, "REJECTED: Non-integer quantity in signal"
+        if _qty_val <= 0:
+            return False, "REJECTED: Quantity must be positive"
     
     # 1. System Lock Check
     stats = database.get_today_stats()
@@ -130,13 +157,13 @@ def validate_signal_armor(signal_data: Dict[str, Any]) -> Tuple[bool, str]:
         
     # 2. Daily Trade Count Limit (Rule 1)
     max_trades = getattr(config, "get_max_daily_trades", lambda: config.MAX_DAILY_TRADES)()
-    if stats.get("trade_count", 0) >= max_trades:
+    if (stats.get("trade_count") or 0) >= max_trades:
         database.lock_system_today(f"Max daily trades limit ({max_trades}) reached")
         return False, f"Max daily trade limit ({max_trades}) reached. Zero overtrading!"
         
     # 3. Daily Loss Limit (Rule 2)
     max_loss = getattr(config, "get_max_daily_loss", lambda: config.MAX_DAILY_LOSS_RUPEES)()
-    if stats.get("total_pnl_rupees", 0.0) <= -max_loss:
+    if float(stats.get("total_pnl_rupees") or 0.0) <= -max_loss:
         database.lock_system_today(f"Daily loss limit (-₹{max_loss}) hit")
         return False, f"Daily max loss (-₹{max_loss}) hit. Capital protection active!"
 
@@ -296,10 +323,30 @@ def calculate_dynamic_greek_brackets(entry_premium: float, delta: float = 0.50, 
     except Exception:
         vix = 15.0
 
-    # Sanitize and clamp inputs against domain errors (negative or zero VIX/ATR/premium)
-    vix = max(8.0, min(35.0, vix))
-    entry_premium = max(10.0, float(entry_premium or 100.0))
-    spot_atr = max(5.0, float(spot_atr or 22.0))
+    # Sanitize and clamp inputs against domain errors (negative, zero, NaN, or Inf VIX/ATR/premium)
+    try:
+        vix_num = float(vix)
+        if not math.isfinite(vix_num):
+            vix_num = 15.0
+    except (TypeError, ValueError):
+        vix_num = 15.0
+    vix = max(8.0, min(35.0, vix_num))
+
+    try:
+        prem_num = float(entry_premium or 100.0)
+        if not math.isfinite(prem_num):
+            prem_num = 100.0
+    except (TypeError, ValueError):
+        prem_num = 100.0
+    entry_premium = max(10.0, min(10000.0, prem_num))
+
+    try:
+        atr_num = float(spot_atr or 22.0)
+        if not math.isfinite(atr_num):
+            atr_num = 22.0
+    except (TypeError, ValueError):
+        atr_num = 22.0
+    spot_atr = max(5.0, min(500.0, atr_num))
 
     # 1. Spot Invalidation Distance (1.3x ATR scaled by VIX volatility)
     multiplier = getattr(config, "SPOT_NOISE_MULTIPLIER", 1.3)
@@ -307,9 +354,9 @@ def calculate_dynamic_greek_brackets(entry_premium: float, delta: float = 0.50, 
     spot_noise_distance = max(18.0, spot_atr * multiplier * vix_scale)
     
     # 2. Option SL Distance via Buchanan Taylor Expansion (Slide 50)
-    delta_val = 0.50 if (delta is None or str(delta) == 'nan') else delta
     try:
-        abs_delta = max(0.20, min(0.95, abs(float(delta_val))))
+        delta_float = abs(float(delta))
+        abs_delta = max(0.20, min(0.95, delta_float)) if math.isfinite(delta_float) else 0.50
     except (ValueError, TypeError):
         abs_delta = 0.50
     
@@ -375,7 +422,14 @@ def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
     symbol = str(prem["symbol"])
     
     # Dynamic Greek-Engineered SL & Target (Buchanan + Passarelli Model)
-    spot_atr = float(signal_data.get("atr", getattr(config, "DEFAULT_SPOT_ATR", 22.0)))
+    default_atr = float(getattr(config, "DEFAULT_SPOT_ATR", 22.0))
+    try:
+        raw_atr = signal_data.get("atr")
+        spot_atr = float(raw_atr) if raw_atr is not None else default_atr
+        if not math.isfinite(spot_atr) or spot_atr <= 0.0:
+            spot_atr = default_atr
+    except (TypeError, ValueError):
+        spot_atr = default_atr
     sl_points, target_points, vix_regime = calculate_dynamic_greek_brackets(
         entry_premium=ask_fill,
         delta=delta,

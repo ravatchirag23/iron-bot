@@ -10,6 +10,7 @@ import hmac
 import html as html_lib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -125,14 +126,17 @@ def monitor_tick(active: Optional[Dict[str, Any]] = None, now_ist: Optional[date
     except TypeError:
         quote = option_chain_shield.get_option_quote_by_strike(held_strike, is_call, spot_price=entry_spot)
 
-    live_ltp = float(quote.get("ltp") or 0.0)
+    try:
+        live_ltp = float(quote.get("ltp") or 0.0)
+    except (TypeError, ValueError):
+        live_ltp = 0.0
     is_test_mode = os.environ.get("IRON_BOT_TEST_MODE") == "1"
     is_sim = bool(quote.get("is_simulated", False))
     is_stale = bool(quote.get("is_stale", False))
     has_error = bool(quote.get("error"))
 
-    if has_error or live_ltp <= 0.0 or (not is_test_mode and (is_sim or is_stale)):
-        reason_tag = quote.get("error") or ("simulated fallback" if is_sim else ("stale quote" if is_stale else "non-positive LTP"))
+    if has_error or not math.isfinite(live_ltp) or live_ltp <= 0.0 or (not is_test_mode and (is_sim or is_stale)):
+        reason_tag = quote.get("error") or ("simulated fallback" if is_sim else ("stale quote" if is_stale else "non-positive/invalid LTP"))
         logger.warning(f"Position monitor pausing tick for {symbol}: NSE feed unavailable ({reason_tag}).")
         now_ts = time.time()
         if (now_ts - float(_feed_down_alert_state.get("ts") or 0.0)) >= 300.0:
@@ -142,7 +146,12 @@ def monitor_tick(active: Optional[Dict[str, Any]] = None, now_ist: Optional[date
             )
         return {"status": "FEED_DOWN_SKIPPED", "reason": reason_tag}
 
-    live_spot = float(quote.get("spot") or entry_spot)
+    try:
+        live_spot = float(quote.get("spot") or entry_spot)
+        if not math.isfinite(live_spot) or live_spot <= 0.0:
+            live_spot = entry_spot
+    except (TypeError, ValueError):
+        live_spot = entry_spot
     entry_p = float(active.get("entry_price") or live_ltp)
     spot_mv = abs(live_spot - entry_spot)
 
@@ -166,7 +175,7 @@ def monitor_tick(active: Optional[Dict[str, Any]] = None, now_ist: Optional[date
     else:
         _glitch_state["count"] = 0
 
-    res = paper_engine.engine.update_tick(live_ltp)
+    res = paper_engine.engine.update_tick(live_ltp, now_ist=now_ist)
     if res and res.get("status") == "CLOSED":
         logger.info(f"Position #{trade_id} closed automatically: {res.get('reason')} at ₹{live_ltp}")
     return res
@@ -383,7 +392,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 if raw_exit is not None:
                     try:
                         val = float(raw_exit)
-                        if 0.0 < val <= 5000.0:
+                        if math.isfinite(val) and 0.0 < val <= 5000.0:
                             exit_px = val
                     except (ValueError, TypeError):
                         exit_px = None
@@ -391,7 +400,9 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 spot_hint: Optional[float] = None
                 if raw_spot_hint is not None:
                     try:
-                        spot_hint = float(raw_spot_hint)
+                        sh = float(raw_spot_hint)
+                        if math.isfinite(sh) and sh > 0.0:
+                            spot_hint = sh
                     except (ValueError, TypeError):
                         spot_hint = None
                 res = paper_engine.engine.force_exit(exit_px, "MANUAL_EXIT_COMMAND", current_spot=spot_hint)
@@ -408,17 +419,46 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"status": "REJECTED", "reason": f"Unrecognized signal action: {raw_sig or 'EMPTY'}"})
             return
 
-        raw_spot = payload.get("spot") or payload.get("close") or payload.get("price")
-        try:
-            spot_price = float(raw_spot) if raw_spot is not None else 25050.0
-        except (ValueError, TypeError):
+        # Validate explicit numeric fields cleanly (reject garbage strings/NaN/Inf instead of silent crash/fallback)
+        raw_spot = None
+        for k in ("spot", "close", "price"):
+            if k in payload and payload[k] is not None:
+                raw_spot = payload[k]
+                break
+        if raw_spot is None:
             spot_price = 25050.0
+        else:
+            try:
+                spot_price = float(raw_spot)
+                if not math.isfinite(spot_price):
+                    raise ValueError("non-finite spot")
+            except (ValueError, TypeError):
+                self._send_json(400, {"status": "REJECTED", "reason": "Invalid or non-finite spot price"})
+                return
 
         raw_entry = payload.get("entry_price")
-        try:
-            entry_price = float(raw_entry) if raw_entry is not None else None
-        except (ValueError, TypeError):
+        if raw_entry is None:
             entry_price = None
+        else:
+            try:
+                entry_price = float(raw_entry)
+                if not math.isfinite(entry_price):
+                    raise ValueError("non-finite entry_price")
+            except (ValueError, TypeError):
+                self._send_json(400, {"status": "REJECTED", "reason": "Invalid or non-finite entry_price"})
+                return
+
+        raw_cr = payload.get("candle_range")
+        if raw_cr is None:
+            candle_range_val = 15.0
+        else:
+            try:
+                candle_range_val = float(raw_cr) if raw_cr != "" else 15.0
+                if not math.isfinite(candle_range_val):
+                    raise ValueError("non-finite candle_range")
+            except (ValueError, TypeError):
+                self._send_json(400, {"status": "REJECTED", "reason": "Invalid or non-finite candle_range"})
+                return
 
         signal_data: Dict[str, Any] = {
             "signal": signal_type,
@@ -428,7 +468,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
             "candle_high": payload.get("candle_high"),
             "candle_low": payload.get("candle_low"),
             "candle_close": payload.get("candle_close"),
-            "candle_range": float(payload.get("candle_range") or 15.0),
+            "candle_range": candle_range_val,
             "atr": payload.get("atr"),
             "pullback_reentry": bool(payload.get("pullback_reentry", False)),
             "is_test": bool(payload.get("is_test", False)) if internal else False,
@@ -503,16 +543,30 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
     def handle_tick(self, payload: dict):
         """Simulate real-time tick to test target or SL movement."""
-        price = float(payload.get("price", 58.0))
+        try:
+            price = float(payload.get("price", 58.0))
+        except (ValueError, TypeError):
+            self._send_json(400, {"error": "Invalid tick price"})
+            return
+        if not math.isfinite(price) or price <= 0.0:
+            self._send_json(400, {"error": "Tick price must be finite and > 0"})
+            return
         res = paper_engine.engine.update_tick(price)
         self._send_json(200, {"tick_result": res})
 
     def handle_simulate(self, payload: dict):
         """Simulate an end-to-end signal trigger for testing."""
         signal = payload.get("signal", "BUY_CE")
-        spot = float(payload.get("spot", 23820.0))
-        entry_price = float(payload.get("entry_price", 58.0))
-        candle_low = float(payload.get("candle_low", 52.0))
+        try:
+            spot = float(payload.get("spot", 23820.0))
+            entry_price = float(payload.get("entry_price", 58.0))
+            candle_low = float(payload.get("candle_low", 52.0))
+        except (ValueError, TypeError):
+            self._send_json(400, {"error": "Invalid numeric simulation parameters"})
+            return
+        if not all(math.isfinite(v) for v in (spot, entry_price, candle_low)):
+            self._send_json(400, {"error": "Simulation parameters must be finite numbers"})
+            return
 
         sim_payload = {
             "signal": signal,
@@ -526,24 +580,20 @@ class WebhookHandler(BaseHTTPRequestHandler):
     def handle_reset(self):
         """Resets today's tracker for fresh testing."""
         today_str = config.get_today_ist()
-        conn = database.get_connection()
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
-        cursor.execute("UPDATE trades SET status = 'CLOSED' WHERE status = 'ACTIVE'")
-        conn.commit()
-        conn.close()
+        with database.db_session() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
+            cursor.execute("UPDATE trades SET status = 'CLOSED' WHERE status = 'ACTIVE'")
         paper_engine.engine.sync_state()
         self._send_json(200, {"status": "RESET_SUCCESSFUL", "message": "Daily limits & active trades cleared for testing"})
 
     def handle_reset_wallet(self):
         """Initializes or resets the 30-Day ₹50K campaign starting today."""
         today_str = config.get_today_ist()
-        conn = database.get_connection()
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM trades WHERE trade_date = ?", (today_str,))
-        cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
-        conn.commit()
-        conn.close()
+        with database.db_session() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM trades WHERE trade_date = ?", (today_str,))
+            cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
         database.init_campaign_wallet(initial_capital=config.INITIAL_WALLET_CAPITAL, start_date=today_str)
         paper_engine.engine.sync_state()
         logger.info(f"30-Day Campaign initialized with ₹{config.INITIAL_WALLET_CAPITAL:,.2f} INR wallet cap on {today_str}")
@@ -563,7 +613,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
     def handle_update_token_page(self, notice: str = ""):
         status = dhan_connector.get_connection_status()
-        notice_html = f"<div style='background: #27ae60; color: white; padding: 12px; border-radius: 8px; margin-bottom: 20px; font-weight: bold;'>{notice}</div>" if notice else ""
+        safe_notice = html_lib.escape(str(notice)) if notice else ""
+        notice_html = f"<div style='background: #27ae60; color: white; padding: 12px; border-radius: 8px; margin-bottom: 20px; font-weight: bold;'>{safe_notice}</div>" if safe_notice else ""
+        safe_client_id = html_lib.escape(str(status.get("client_id", "")))
+        safe_validity = html_lib.escape(str(status.get("token_validity", "")))
         
         html = f"""
         <!DOCTYPE html>
@@ -588,8 +641,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 <h2>⚡ DhanHQ 24h Token Renewal</h2>
                 {notice_html}
                 <div class="status-box">
-                    <div><b>Client ID:</b> {status.get('client_id')}</div>
-                    <div><b>Token Validity:</b> {status.get('token_validity')}</div>
+                    <div><b>Client ID:</b> {safe_client_id}</div>
+                    <div><b>Token Validity:</b> {safe_validity}</div>
                     <div><b>Status:</b> {'🟢 CONNECTED' if status.get('connected') else '🔴 EXPIRED'}</div>
                     <div><b>Canary Execution:</b> 🛡️ 100% Virtual Mode Locked</div>
                 </div>

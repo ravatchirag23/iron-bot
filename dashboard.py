@@ -13,6 +13,7 @@ Features:
 """
 
 import json
+import math
 import os
 import re
 from datetime import datetime, time
@@ -78,7 +79,7 @@ def get_live_dashboard_state() -> Dict[str, Any]:
             q_ltp = float(quote.get("ltp") or 0.0)
             q_sim = bool(quote.get("is_simulated", False))
             q_stale = bool(quote.get("is_stale", False))
-            if q_ltp <= 0.0 or (os.environ.get("IRON_BOT_TEST_MODE") != "1" and (q_sim or q_stale)):
+            if not math.isfinite(q_ltp) or q_ltp <= 0.0 or (os.environ.get("IRON_BOT_TEST_MODE") != "1" and (q_sim or q_stale)):
                 feed_ok = False
                 live_ltp = entry
             else:
@@ -1873,6 +1874,23 @@ def render_dashboard_html() -> str:
             }
         }
 
+        function escapeHtml(val) {
+            if (val === null || val === undefined) return '';
+            return String(val)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function safeHref(url) {
+            if (!url || typeof url !== 'string') return '#';
+            const trimmed = url.trim();
+            if (/^https?:/i.test(trimmed) && (trimmed.toLowerCase().startsWith('http://') || trimmed.toLowerCase().startsWith('https://'))) return escapeHtml(trimmed);
+            return '#';
+        }
+
         // CNBC News Ticker Marquee Generator
         function updateNewsTicker(newsList) {
             if (!newsList || newsList.length === 0) return;
@@ -1881,8 +1899,8 @@ def render_dashboard_html() -> str:
             const itemsHtml = newsList.map(item => `
                 <span class="ticker-news-item">
                     <span class="news-dot">●</span>
-                    <a href="${item.link || '#'}" target="_blank" rel="noopener noreferrer">${item.title}</a>
-                    <span class="news-time">${item.pubDate ? item.pubDate.split(' ').slice(0, 4).join(' ') : 'Live'}</span>
+                    <a href="${safeHref(item.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a>
+                    <span class="news-time">${escapeHtml(item.pubDate ? item.pubDate.split(' ').slice(0, 4).join(' ') : 'Live')}</span>
                 </span>
             `).join(' &bull; ');
             track.innerHTML = itemsHtml + ' &bull; ' + itemsHtml;
@@ -2137,9 +2155,9 @@ def render_dashboard_html() -> str:
                                 <div class="active-trade-header">
                                     <div>
                                         <span class="pill ${at.is_call ? 'pill-green' : 'pill-red'}" style="margin-bottom: 6px; display: inline-flex;">
-                                            ${at.side} • 1 LOT (${at.quantity} QTY)
+                                            ${escapeHtml(at.side)} • 1 LOT (${Number(at.quantity) || 0} QTY)
                                         </span>
-                                        <div class="strike-title">${at.symbol}</div>
+                                        <div class="strike-title">${escapeHtml(at.symbol)}</div>
                                     </div>
                                     <div style="text-align: right;">
                                         <div style="font-size: 11px; color: var(--text-muted); font-weight: 700;">UNREALIZED P&L</div>
@@ -2199,7 +2217,7 @@ def render_dashboard_html() -> str:
                                         Milestone: <b id="active-milestone" style="color: var(--purple);">${at.milestone === 1 ? '🛡️ Soft Buffer Active (SL @ -6 pts)' : (at.milestone >= 2 ? '🔒 Cost Lock Active (₹0 Risk)' : 'Level 0 (Initial SL Active)')}</b>
                                     </div>
                                     <div style="font-size: 11px; color: var(--text-muted);">
-                                        Entered: <span class="mono">${at.timestamp}</span>
+                                        Entered: <span class="mono">${escapeHtml(at.timestamp)}</span>
                                     </div>
                                 </div>
 
@@ -2325,7 +2343,7 @@ def render_dashboard_html() -> str:
                     if (mr.factors && mr.factors.length > 0) {
                         factorBox.innerHTML = mr.factors.map(f => `
                             <div style="background: rgba(0,0,0,0.18); padding: 8px 12px; border-radius: 6px; font-size: 12px; border-left: 3px solid var(--blue);">
-                                ${f}
+                                ${escapeHtml(f)}
                             </div>
                         `).join('');
                     } else {
@@ -2342,13 +2360,13 @@ def render_dashboard_html() -> str:
                         const pnlColor = pts >= 0 ? 'var(--green)' : 'var(--red)';
                         const ptsStr = (pts >= 0 ? '+' : '') + pts.toFixed(1) + ' pts';
                         const cashStr = (cash >= 0 ? '+₹' : '-₹') + Math.abs(cash).toFixed(2);
-                        const isCall = t.symbol.includes('CE');
+                        const isCall = String(t.symbol || '').includes('CE');
 
                         return `
                             <tr>
-                                <td class="mono">#${t.id}</td>
-                                <td class="mono" style="font-size: 12px;">${t.timestamp}</td>
-                                <td><b>${t.symbol}</b></td>
+                                <td class="mono">#${Number(t.id) || 0}</td>
+                                <td class="mono" style="font-size: 12px;">${escapeHtml(t.timestamp)}</td>
+                                <td><b>${escapeHtml(t.symbol)}</b></td>
                                 <td><span class="pill ${isCall ? 'pill-green' : 'pill-red'}" style="padding: 2px 6px; font-size: 10px;">${isCall ? 'CE' : 'PE'}</span></td>
                                 <td class="mono">₹${t.entry_price.toFixed(2)}</td>
                                 <td class="mono">₹${t.sl_price.toFixed(2)}</td>
@@ -2356,8 +2374,8 @@ def render_dashboard_html() -> str:
                                 <td class="mono">${t.exit_price ? '₹' + t.exit_price.toFixed(2) : '-'}</td>
                                 <td class="mono" style="color: ${pnlColor}; font-weight: 700;">${ptsStr}</td>
                                 <td class="mono" style="color: ${pnlColor}; font-weight: 700;">${cashStr}</td>
-                                <td><span class="pill" style="font-size: 10px;">${t.exit_reason || 'ACTIVE'}</span></td>
-                                <td><span class="pill ${t.status === 'ACTIVE' ? 'pill-green' : ''}" style="font-size: 10px;">${t.status}</span></td>
+                                <td><span class="pill" style="font-size: 10px;">${escapeHtml(t.exit_reason || 'ACTIVE')}</span></td>
+                                <td><span class="pill ${t.status === 'ACTIVE' ? 'pill-green' : ''}" style="font-size: 10px;">${escapeHtml(t.status)}</span></td>
                             </tr>
                         `;
                     }).join('');

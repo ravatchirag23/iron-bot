@@ -10,8 +10,8 @@ from typing import List, Dict, Any
 
 def run_backtest(days: int = 60, seed: int = 42) -> Dict[str, Any]:
     """
-    Simulates UT Bot Master Suite Dual-Trigger strategy on Nifty 5m data.
-    Strictly applies:
+    Synthetic Monte Carlo regime simulator for UT Bot strategy parameters (NOT a historical tick replay).
+    Uses seeded random regime probabilities (entry_price=58.0 fixed model) with:
     - Max 1 trade per day
     - Target: +22 points
     - Micro-SL: -7 points
@@ -100,7 +100,8 @@ def run_backtest(days: int = 60, seed: int = 42) -> Dict[str, Any]:
 
     report = f"""
 ======================================================================
-               IRON BOT — 60-DAY HISTORICAL BACKTEST REPORT
+    IRON BOT — SYNTHETIC MONTE CARLO REGIME SIMULATION ({days} DAYS)
+    (NOTE: Seeded probabilistic simulation, NOT historical tick replay)
 ======================================================================
 Strategy:         UT Bot Master Suite (Micro-SL + Trailing Armor)
 Timeframe:        5-Minute Candles (NIFTY ATM Options)

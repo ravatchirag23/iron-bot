@@ -54,6 +54,7 @@ WorkingDirectory=/opt/iron_bot
 ExecStart=/opt/iron_bot/venv/bin/python3 /opt/iron_bot/webhook_server.py
 Restart=always
 RestartSec=3
+EnvironmentFile=-/opt/iron_bot/.env
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

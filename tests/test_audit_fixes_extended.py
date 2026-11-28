@@ -201,7 +201,9 @@ class TestPremiumAndCacheSafetyExtended(IsolatedAuditTestCase):
         with self.assertRaises(risk_manager.PremiumUnavailableError):
             risk_manager.calculate_trade_parameters({"signal": "BUY_CE", "spot": 25050.0})
 
-        ok, why = risk_manager.validate_signal_armor({"signal": "BUY_CE", "spot": 25050.0, "candle_range": 15.0})
+        now_mkt = datetime(2026, 11, 30, 10, 30, tzinfo=config.IST_TIMEZONE)
+        with patch("config.get_now_ist", return_value=now_mkt):
+            ok, why = risk_manager.validate_signal_armor({"signal": "BUY_CE", "spot": 25050.0, "candle_range": 15.0})
         self.assertFalse(ok)
         self.assertIn("NO_LIVE_PREMIUM", why)
 
@@ -474,6 +476,168 @@ class TestHttpSecurityAndMacroDashboardExtended(IsolatedAuditTestCase):
         finally:
             os.environ.pop("TEST_DOTENV_A", None)
             os.environ.pop("TEST_DOTENV_B", None)
+
+
+class TestAdversarialDushmanRegressions(IsolatedAuditTestCase):
+    def test_nan_and_inf_ticks_and_force_exit_cannot_corrupt_ledger(self):
+        tid = self._new_trade(entry=200.0, sl=186.0, target=214.0, runner=1)
+        now = datetime(2026, 11, 30, 11, 0, tzinfo=config.IST_TIMEZONE)
+        self.assertIsNone(paper_engine.engine.update_tick(float("nan"), now_ist=now))
+        self.assertIsNone(paper_engine.engine.update_tick(float("inf"), now_ist=now))
+        self.assertIsNone(paper_engine.engine.update_tick(float("-inf"), now_ist=now))
+        active = database.get_active_trade()
+        self.assertEqual(active["sl_price"], 186.0)
+        self.assertEqual(active["target_price"], 214.0)
+
+        with patch("option_chain_shield.get_option_quote_by_strike", return_value={"ltp": 205.0, "bid": 204.4, "is_simulated": False, "is_stale": False}):
+            res = paper_engine.engine.force_exit(exit_price=float("nan"), reason="NAN_GUARD")
+        self.assertEqual(res["status"], "CLOSED")
+        self.assertNotIn("nan", str(res["pnl_rupees"]).lower())
+        stats = database.get_today_stats()
+        self.assertIsInstance(stats["total_pnl_rupees"], float)
+
+    def test_unclosed_forming_bar_cannot_hijack_ut_bot_state_or_pullback(self):
+        s = native_scanner.NativeMarketScanner()
+        base_t = 1700000000
+        candles = []
+        for i in range(25):
+            p = 25200.0 + (i * 0.5)
+            candles.append({"time": base_t + i * 300, "open": p - 2.0, "high": p + 4.0, "low": p - 3.0, "close": p})
+        candles.append({"time": base_t + 25 * 300, "open": 25215.0, "high": 25216.0, "low": 25208.0, "close": 25210.0})
+        candles.append({"time": base_t + 26 * 300, "open": 25210.0, "high": 25225.0, "low": 25209.0, "close": 25222.0})
+        candles.append({"time": base_t + 27 * 300, "open": 25222.0, "high": 25222.0, "low": 25000.0, "close": 25010.0})
+
+        with patch("time.time", return_value=base_t + 27 * 300 + 30):
+            pos, _, sig = s.evaluate_ut_bot(candles)
+        self.assertEqual(pos, 1)
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig["signal"], "BUY_CE")
+
+    def test_dhan_token_verified_directly_before_overwrite_and_ec2_url(self):
+        import dhan_connector
+        database.set_config("DHAN_ACCESS_TOKEN", "OLD_GOOD_TOKEN_12345678901234567890")
+
+        with patch.object(dhan_connector, "_api_get", return_value=None) as mock_get:
+            res = dhan_connector.update_access_token("BROKEN_CANDIDATE_TOKEN_1234567890")
+            self.assertFalse(res["success"])
+            self.assertEqual(mock_get.call_args.kwargs.get("access_token"), "BROKEN_CANDIDATE_TOKEN_1234567890")
+            self.assertEqual(database.get_config("DHAN_ACCESS_TOKEN"), "OLD_GOOD_TOKEN_12345678901234567890")
+
+        with patch.object(dhan_connector, "get_connection_status", return_value={"connected": False}), \
+             patch("telegram_notifier.send_telegram_alert") as mock_tg:
+            dhan_connector.run_8am_handshake(force=True)
+            msg = mock_tg.call_args.args[0]
+            self.assertNotIn("onrender.com", msg)
+            self.assertIn("/update_token", msg)
+
+    def test_risk_manager_guards_nan_atr_none_bad_signal_and_bad_quantity(self):
+        for bad in (
+            {"signal": "BUY_CE", "spot": float("nan"), "entry_price": 200.0, "is_test": True},
+            {"signal": "BUY_CE", "spot": 25050.0, "entry_price": float("inf"), "is_test": True},
+            {"signal": "BUY_CE", "spot": 25050.0, "entry_price": 200.0, "candle_range": float("nan"), "is_test": True},
+            {"signal": "BUY_CE", "spot": 25050.0, "entry_price": 200.0, "quantity": "abc", "is_test": True},
+            {"signal": "BUY_CE", "spot": 25050.0, "entry_price": 200.0, "quantity": -65, "is_test": True},
+            {"signal": None, "spot": 25050.0, "entry_price": 200.0, "is_test": True},
+        ):
+            ok, _ = risk_manager.validate_signal_armor(bad)
+            self.assertFalse(ok)
+
+        params = risk_manager.calculate_trade_parameters({"signal": "BUY_CE", "spot": 25050.0, "entry_price": 200.0, "atr": None})
+        self.assertLess(params["sl_price"], params["entry_price"])
+        sl, tp, _ = risk_manager.calculate_dynamic_greek_brackets(float("nan"), delta=float("inf"), spot_atr=float("nan"))
+        self.assertTrue(sl >= 6.0 and tp > 0.0)
+
+    def test_reset_daily_limits_only_clears_target_date_audit_logs(self):
+        with database.db_session() as conn:
+            conn.execute("INSERT INTO audit_logs (timestamp, event_type, details) VALUES ('2026-11-26 10:00:00', 'OLD', 'keep')")
+            conn.execute("INSERT INTO audit_logs (timestamp, event_type, details) VALUES ('2026-11-27 10:00:00', 'DEL', 'drop')")
+            conn.execute("INSERT INTO audit_logs (timestamp, event_type, details) VALUES ('2026-11-28 10:00:00', 'NEW', 'keep2')")
+        database.reset_daily_limits("2026-11-27")
+        with database.db_session() as conn:
+            rows = [r[0] for r in conn.execute("SELECT event_type FROM audit_logs ORDER BY id").fetchall()]
+        self.assertEqual(rows, ["OLD", "NEW"])
+
+    def test_option_chain_ignores_null_strike_prices(self):
+        payload = json.dumps({
+            "records": {
+                "underlyingValue": 25050.0,
+                "expiryDates": ["05-Dec-2026"],
+                "data": [
+                    {"expiryDate": "05-Dec-2026", "strikePrice": None, "CE": {"openInterest": 9999}, "PE": {"openInterest": 9999}},
+                    {"expiryDate": "05-Dec-2026", "strikePrice": 25050, "CE": {"lastPrice": 120.0, "openInterest": 500}, "PE": {"lastPrice": 115.0, "openInterest": 600}},
+                ],
+            }
+        }).encode()
+
+        class FakeResp:
+            def read(self):
+                return payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=FakeResp()):
+            res = option_chain_shield.fetch_live_nse_option_chain()
+        self.assertIsNotNone(res)
+        self.assertEqual(res["atm_strike"], 25050)
+        self.assertIn(25050, res["strikes"])
+
+    def test_macro_falsy_zero_us_markets_and_candle_url_sanitation(self):
+        os.environ["IRON_BOT_TEST_MODE"] = "0"
+        with patch("macro_radar.fetch_gift_nifty", return_value=(25000.0, 0.0)), \
+             patch("macro_radar.fetch_yahoo_quote", side_effect=[
+                 (44000.0, 0.0), (19000.0, 3.0), (75.0, 0.0), (84.0, 0.0), (15.0, 0.0), (25000.0, 0.0)
+             ]):
+            m = macro_radar.get_macro_sentiment(force=True)
+        # Average of (0.0 + 3.0) / 2 = +1.5% (>= 1.0 -> +25 pts), NOT 3.0 from truthiness bypass
+        self.assertTrue(any("+1.50%" in f for f in m["factors"]), m["factors"])
+        self.assertEqual(macro_radar.fetch_candles("../../etc/passwd", "5m", "2d"), [])
+
+    def test_dashboard_html_escapes_untrusted_strings_and_blocks_js_href(self):
+        html_doc = dashboard.render_dashboard_html()
+        self.assertIn("function escapeHtml(", html_doc)
+        self.assertIn("function safeHref(", html_doc)
+        self.assertIn("escapeHtml(item.title)", html_doc)
+        self.assertIn("safeHref(item.link)", html_doc)
+        self.assertIn("escapeHtml(f)", html_doc)
+
+    def test_monitor_tick_rejects_nan_ltp_and_webhook_rejects_bad_numbers(self):
+        self._new_trade(entry=200.0, sl=186.0, target=214.0, spot=25000.0)
+        now = datetime(2026, 11, 30, 11, 0, tzinfo=config.IST_TIMEZONE)
+        with patch("option_chain_shield.get_option_quote_by_strike", return_value={"ltp": float("nan"), "spot": 25000.0, "is_simulated": False, "is_stale": False}):
+            res = webhook_server.monitor_tick(now_ist=now)
+        self.assertEqual(res["status"], "FEED_DOWN_SKIPPED")
+
+        srv = webhook_server.ThreadingHTTPServer(("127.0.0.1", 0), webhook_server.WebhookHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            config.WEBHOOK_SECRET = "sec"
+            for ep, body in (
+                ("/webhook", {"signal": "BUY_CE", "spot": "not_a_num"}),
+                ("/tick", {"price": "abc"}),
+                ("/simulate", {"signal": "BUY_CE", "spot": "bad"}),
+            ):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{ep}",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json", "X-Iron-Secret": "sec"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req)
+                self.assertEqual(ctx.exception.code, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_telegram_creds_resolved_dynamically_and_keepalive_uses_tls(self):
+        import telegram_notifier, keep_alive_render, ssl
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "dyn_tok", "TELEGRAM_CHAT_ID": "dyn_chat"}):
+            t, c = telegram_notifier._get_telegram_creds()
+            self.assertEqual((t, c), ("dyn_tok", "dyn_chat"))
+        self.assertEqual(keep_alive_render._ctx.verify_mode, ssl.CERT_REQUIRED)
 
 
 if __name__ == "__main__":

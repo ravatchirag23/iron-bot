@@ -13,8 +13,10 @@ Strictly loosely coupled: Zero crashes, graceful fallback to NEUTRAL on network 
 """
 
 import urllib.request
+import urllib.parse
 import json
 import logging
+import math
 import ssl
 import time
 import html
@@ -117,39 +119,58 @@ def fetch_candles(ticker: str = "^NSEI", interval: str = "5m", range_param: str 
         "NASDAQ": "^IXIC",
         "^IXIC": "^IXIC"
     }
-    resolved_ticker = symbol_map.get(ticker.upper(), ticker)
+    resolved_ticker = symbol_map.get(str(ticker or "^NSEI").upper().strip(), str(ticker or "^NSEI").strip())
+    safe_interval = str(interval or "5m").strip()
+    safe_range = str(range_param or "2d").strip()
+    if not re.fullmatch(r"[0-9A-Za-z]+", safe_interval):
+        safe_interval = "5m"
+    if not re.fullmatch(r"[0-9A-Za-z]+", safe_range):
+        safe_range = "2d"
+    if not re.fullmatch(r"[A-Za-z0-9^.=_-]{1,24}", resolved_ticker):
+        return []
 
-    cache_key = f"{resolved_ticker}_{interval}_{range_param}"
+    cache_key = f"{resolved_ticker}_{safe_interval}_{safe_range}"
     now = time.time()
     with _cache_lock:
         if cache_key in _candles_cache and (now - _candles_cache_time.get(cache_key, 0)) < 20.0:
             return list(_candles_cache[cache_key])
 
     try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{resolved_ticker}?interval={interval}&range={range_param}"
+        encoded_ticker = urllib.parse.quote(resolved_ticker, safe="")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?interval={safe_interval}&range={safe_range}"
         req = urllib.request.Request(url, headers=HEADERS)
         with urllib.request.urlopen(req, context=_ssl_ctx, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             result = data["chart"]["result"][0]
-            timestamps = result.get("timestamp", [])
+            timestamps = result.get("timestamp") or []
             quote = result["indicators"]["quote"][0]
-            opens = quote.get("open", [])
-            highs = quote.get("high", [])
-            lows = quote.get("low", [])
-            closes = quote.get("close", [])
-            volumes = quote.get("volume", [])
+            opens = quote.get("open") or []
+            highs = quote.get("high") or []
+            lows = quote.get("low") or []
+            closes = quote.get("close") or []
+            volumes = quote.get("volume") or []
             
             candles = []
-            for i in range(len(timestamps)):
-                if opens[i] is not None and closes[i] is not None:
-                    candles.append({
-                        "time": int(timestamps[i]),
-                        "open": round(float(opens[i]), 2),
-                        "high": round(float(highs[i]), 2),
-                        "low": round(float(lows[i]), 2),
-                        "close": round(float(closes[i]), 2),
-                        "volume": int(volumes[i] or 0)
-                    })
+            limit = min(len(timestamps), len(opens), len(highs), len(lows), len(closes))
+            for i in range(limit):
+                o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+                if None in (timestamps[i], o, h, l, c):
+                    continue
+                try:
+                    fo, fh, fl, fc = float(o), float(h), float(l), float(c)
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(v) for v in (fo, fh, fl, fc)):
+                    continue
+                vol_raw = volumes[i] if i < len(volumes) else 0
+                candles.append({
+                    "time": int(timestamps[i]),
+                    "open": round(fo, 2),
+                    "high": round(fh, 2),
+                    "low": round(fl, 2),
+                    "close": round(fc, 2),
+                    "volume": int(vol_raw or 0)
+                })
             if candles:
                 with _cache_lock:
                     _candles_cache[cache_key] = candles
@@ -171,7 +192,7 @@ def fetch_yahoo_quote(ticker: str) -> Tuple[float, float]:
         with urllib.request.urlopen(req, context=_ssl_ctx, timeout=4) as response:
             data = json.loads(response.read().decode("utf-8"))
             meta = data["chart"]["result"][0]["meta"]
-            price = float(meta.get("regularMarketPrice", 0.0))
+            price = float(meta.get("regularMarketPrice") or 0.0)
             
             # Extract official session percentage change directly from exchange metadata
             chg = meta.get("regularMarketChangePercent")
@@ -180,7 +201,7 @@ def fetch_yahoo_quote(ticker: str) -> Tuple[float, float]:
             if chg is not None:
                 pct_change = round(float(chg), 2)
             else:
-                prev = float(meta.get("chartPreviousClose", price))
+                prev = float(meta.get("chartPreviousClose") or price)
                 pct_change = round(((price - prev) / prev) * 100, 2) if prev else 0.0
                 
             return price, pct_change
@@ -318,7 +339,7 @@ def get_macro_sentiment(force: bool = False) -> Dict[str, Any]:
             factors.append(f"GIFT Nifty Flat ({gift_chg:+.2f}%) (0)")
 
     # 2. US Markets Weight — Max ±25 pts
-    us_avg = (dow_chg + nas_chg) / 2.0 if (dow_chg and nas_chg) else (dow_chg or nas_chg or 0.0)
+    us_avg = (dow_chg + nas_chg) / 2.0 if (dow_chg is not None and nas_chg is not None) else (dow_chg if dow_chg is not None else (nas_chg if nas_chg is not None else 0.0))
     if us_avg >= 1.0:
         score += 25
         factors.append(f"Strong US Overnight Rally ({us_avg:+.2f}%) (+25)")

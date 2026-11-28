@@ -41,37 +41,49 @@ def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
         with urllib.request.urlopen(req, context=_ssl_ctx, timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         
-        records = data.get("records", {})
-        underlying = float(records.get("underlyingValue", 25050.0))
-        expiry_dates = records.get("expiryDates", [])
+        records = data.get("records") or {}
+        underlying = float(records.get("underlyingValue") or 25050.0)
+        expiry_dates = records.get("expiryDates") or []
         if not expiry_dates:
             return None
         nearest_expiry = expiry_dates[0]
         
-        all_data = records.get("data", [])
-        expiry_data = [r for r in all_data if r.get("expiryDate") == nearest_expiry]
+        all_data = records.get("data") or []
+        raw_expiry_data = [r for r in all_data if isinstance(r, dict) and r.get("expiryDate") == nearest_expiry]
+        # Filter out corrupted records missing numeric strikePrice (prevents NoneType TypeError)
+        expiry_data = []
+        for r in raw_expiry_data:
+            raw_sp = r.get("strikePrice")
+            if raw_sp is None:
+                continue
+            try:
+                sp_num = int(float(raw_sp))
+            except (TypeError, ValueError):
+                continue
+            if sp_num > 0:
+                expiry_data.append((sp_num, r))
         if not expiry_data:
             return None
             
         atm_strike = round(underlying / 50.0) * 50
         
-        total_call_oi = sum(((r.get("CE") or {}).get("openInterest") or 0) for r in expiry_data)
-        total_put_oi = sum(((r.get("PE") or {}).get("openInterest") or 0) for r in expiry_data)
+        total_call_oi = sum(((r.get("CE") or {}).get("openInterest") or 0) for _, r in expiry_data)
+        total_put_oi = sum(((r.get("PE") or {}).get("openInterest") or 0) for _, r in expiry_data)
         pcr = round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else 1.0
         
         # Local walls (within +/- 500 pts of ATM to capture actionable institutional defense)
-        near_records = [r for r in expiry_data if abs(r.get("strikePrice", 0) - underlying) <= 500]
+        near_records = [(sp, r) for sp, r in expiry_data if abs(sp - underlying) <= 500]
         if not near_records:
             near_records = expiry_data
             
-        call_recs = [r for r in near_records if r.get("strikePrice", 0) >= atm_strike]
-        put_recs = [r for r in near_records if r.get("strikePrice", 0) <= atm_strike]
+        call_recs = [(sp, r) for sp, r in near_records if sp >= atm_strike]
+        put_recs = [(sp, r) for sp, r in near_records if sp <= atm_strike]
         
-        call_wall_rec = max(call_recs, key=lambda r: ((r.get("CE") or {}).get("openInterest") or 0)) if call_recs else near_records[0]
-        put_wall_rec = max(put_recs, key=lambda r: ((r.get("PE") or {}).get("openInterest") or 0)) if put_recs else near_records[0]
+        call_wall_sp, call_wall_rec = max(call_recs, key=lambda item: ((item[1].get("CE") or {}).get("openInterest") or 0)) if call_recs else near_records[0]
+        put_wall_sp, put_wall_rec = max(put_recs, key=lambda item: ((item[1].get("PE") or {}).get("openInterest") or 0)) if put_recs else near_records[0]
         
         # ATM record
-        atm_rec = next((r for r in expiry_data if r.get("strikePrice") == atm_strike), None)
+        atm_rec = next((r for sp, r in expiry_data if sp == atm_strike), None)
         ce_info = (atm_rec.get("CE") or {}) if atm_rec else {}
         pe_info = (atm_rec.get("PE") or {}) if atm_rec else {}
         
@@ -80,13 +92,11 @@ def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
         
         # Build full strike-level lookup table for exact active position monitoring
         strikes_map = {}
-        for r in expiry_data:
-            sp = int(r.get("strikePrice", 0))
-            if sp > 0:
-                strikes_map[sp] = {
-                    "CE": r.get("CE") or {},
-                    "PE": r.get("PE") or {}
-                }
+        for sp, r in expiry_data:
+            strikes_map[sp] = {
+                "CE": r.get("CE") or {},
+                "PE": r.get("PE") or {}
+            }
 
         return {
             "spot": underlying,
@@ -103,8 +113,8 @@ def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
             "pe_delta": float(pe_info.get("delta") or -0.50),
             "ce_iv": float(ce_info.get("impliedVolatility") or 15.0),
             "pe_iv": float(pe_info.get("impliedVolatility") or 15.0),
-            "call_wall_resistance": int(call_wall_rec.get("strikePrice", atm_strike + 150)),
-            "put_wall_support": int(put_wall_rec.get("strikePrice", atm_strike - 150)),
+            "call_wall_resistance": int(call_wall_sp or (atm_strike + 150)),
+            "put_wall_support": int(put_wall_sp or (atm_strike - 150)),
             "call_wall_oi": int(((call_wall_rec.get("CE") or {}).get("openInterest") or 0)),
             "put_wall_oi": int(((put_wall_rec.get("PE") or {}).get("openInterest") or 0)),
             "total_call_oi": total_call_oi,
