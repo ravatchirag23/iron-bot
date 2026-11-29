@@ -28,6 +28,8 @@ import macro_radar
 import option_chain_shield
 import dhan_connector
 import angel_connector
+import fyers_connector
+import market_recorder
 
 logging.basicConfig(
     level=logging.INFO,
@@ -102,6 +104,17 @@ def get_health() -> Dict[str, Any]:
         and feed_age <= float(getattr(config, "MAX_QUOTE_AGE_SECONDS", 20.0))
     )
     secret_configured = bool(getattr(config, "WEBHOOK_SECRET", "") or os.environ.get("IRON_BOT_SECRET", ""))
+    rec_stats = {}
+    try:
+        rec_stats = market_recorder.get_recording_stats()
+    except Exception:
+        rec_stats = {}
+    scanner_source = "yahoo"
+    try:
+        import native_scanner
+        scanner_source = getattr(native_scanner.scanner, "data_source", "yahoo")
+    except Exception:
+        pass
 
     return {
         "status": "OK" if db_ok else "DEGRADED",
@@ -111,6 +124,15 @@ def get_health() -> Dict[str, Any]:
         "monitor_beat_age_s": beat_age,
         "feed_ok": feed_ok,
         "feed_age_s": feed_age,
+        "feed_source": cached_snap.get("source") if isinstance(cached_snap, dict) else None,
+        "scanner_source": scanner_source,
+        "fyers_configured": fyers_connector.is_configured(),
+        "market_recorder": {
+            "candles_1m": rec_stats.get("candles_1m", 0),
+            "candles_5m": rec_stats.get("candles_5m", 0),
+            "candles_1d": rec_stats.get("candles_1d", 0),
+            "option_snapshots": rec_stats.get("option_snapshots", 0),
+        },
         "auth_configured": secret_configured,
         "paper_mode": bool(getattr(config, "PAPER_TRADING_MODE", True)),
         "allow_live_orders": bool(getattr(config, "ALLOW_LIVE_ORDERS", False)),
@@ -341,6 +363,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(200, data)
         elif path == "/dhan":
             data = dhan_connector.get_connection_status()
+            self._send_json(200, data)
+        elif path == "/fyers":
+            data = fyers_connector.get_connection_status()
+            data["market_recorder"] = market_recorder.get_recording_stats()
             self._send_json(200, data)
         elif path == "/handshake":
             if not self._guard():
@@ -698,10 +724,14 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
     def handle_update_token_page(self, notice: str = ""):
         status = dhan_connector.get_connection_status()
+        fyers_status = fyers_connector.get_connection_status()
         safe_notice = html_lib.escape(str(notice)) if notice else ""
         notice_html = f"<div style='background: #27ae60; color: white; padding: 12px; border-radius: 8px; margin-bottom: 20px; font-weight: bold;'>{safe_notice}</div>" if safe_notice else ""
         safe_client_id = html_lib.escape(str(status.get("client_id", "")))
         safe_validity = html_lib.escape(str(status.get("token_validity", "")))
+        safe_fyers_id = html_lib.escape(str(fyers_status.get("fy_id") or fyers_status.get("app_id") or "NOT_SET"))
+        safe_fyers_state = html_lib.escape(str(fyers_status.get("status_text", "")))
+        fyers_auth_url = html_lib.escape(fyers_connector.get_auth_url() or "#")
         
         html = f"""
         <!DOCTYPE html>
@@ -748,6 +778,25 @@ class WebhookHandler(BaseHTTPRequestHandler):
                     4. Paste above and click <b>Update Token</b>.<br>
                     <i>Instant live update in memory & DB — zero Render restart needed!</i>
                 </div>
+
+                <hr style="border-color: #334155; margin: 25px 0;">
+                <h2>📊 Fyers Data Feed Token (6:30 AM Daily)</h2>
+                <div class="status-box">
+                    <div><b>Fyers ID / App:</b> {safe_fyers_id}</div>
+                    <div><b>Status:</b> {safe_fyers_state}</div>
+                    <div><b>Mode:</b> 🛡️ Read-Only Market Data (Zero Live Orders)</div>
+                </div>
+                <form action="/update_token" method="POST">
+                    <input type="hidden" name="broker" value="fyers" />
+                    <label style="font-size: 14px; font-weight: bold; display: block; margin-bottom: 8px;">Admin Secret (X-Iron-Secret):</label>
+                    <input type="password" name="secret" placeholder="Enter IRON_BOT_SECRET" style="width:100%;box-sizing:border-box;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:10px;margin-bottom:12px;" />
+                    <label style="font-size: 14px; font-weight: bold; display: block; margin-bottom: 8px;">Paste Fyers Redirect URL or Auth Code:</label>
+                    <textarea name="token" placeholder="https://trade.fyers.in/api-login/redirect-uri/index.html?...&auth_code=..." required></textarea>
+                    <button type="submit">Update Fyers Data Token</button>
+                </form>
+                <div class="instructions">
+                    <b>Fyers 1-Click Login:</b> <a href="{fyers_auth_url}" target="_blank">Open Fyers Login Page →</a> (login karke poora redirect URL upar paste karo).
+                </div>
                 <div style="margin-top: 15px; text-align: center;">
                     <a href="/status">← Back to Dashboard</a>
                 </div>
@@ -762,14 +811,28 @@ class WebhookHandler(BaseHTTPRequestHandler):
         raw_str = post_data.decode("utf-8", errors="ignore")
         
         new_token = ""
+        broker = ""
         try:
             parsed_json = json.loads(raw_str)
-            new_token = parsed_json.get("token", "")
+            new_token = str(parsed_json.get("token", ""))
+            broker = str(parsed_json.get("broker", "")).strip().lower()
         except Exception:
             parsed_form = urllib.parse.parse_qs(raw_str)
             tokens = parsed_form.get("token", [])
             if tokens:
                 new_token = tokens[0]
+            brokers = parsed_form.get("broker", [])
+            if brokers:
+                broker = str(brokers[0]).strip().lower()
+
+        if broker == "fyers" or "auth_code=" in new_token:
+            res = fyers_connector.update_access_token(new_token)
+            if res.get("success"):
+                notice = f"✅ Fyers Token Updated ({res.get('fy_id')})! Valid until: {res.get('validity')}"
+                self.handle_update_token_page(notice=notice)
+            else:
+                self._send_json(400, res)
+            return
 
         res = dhan_connector.update_access_token(new_token)
         if res.get("success"):

@@ -153,6 +153,17 @@ def get_live_dashboard_state() -> Dict[str, Any]:
     except Exception:
         angel_info = {"broker": "Angel One", "connected": False, "client_code": os.environ.get("ANGEL_CLIENT_CODE", "NOT_SET"), "status_text": "OFFLINE"}
 
+    fyers_info = {}
+    rec_stats = {}
+    try:
+        import fyers_connector
+        import market_recorder
+        fyers_info = fyers_connector.get_connection_status()
+        rec_stats = market_recorder.get_recording_stats()
+    except Exception:
+        fyers_info = {"broker": "Fyers API v3", "connected": False, "status_text": "OFFLINE"}
+        rec_stats = {}
+
     # 7. Dynamic Greeks Parameters Breakdown
     vix = 13.5
     try:
@@ -281,6 +292,8 @@ def get_live_dashboard_state() -> Dict[str, Any]:
             "sentiment": oi_data.get("sentiment", "NEUTRAL")
         },
         "broker": angel_info,
+        "fyers": fyers_info,
+        "market_recorder": rec_stats,
         "wallet": database.get_wallet_stats(),
         "recent_trades": all_trades[:20],
         "news": macro_radar.fetch_cnbc_news()

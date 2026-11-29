@@ -46,9 +46,21 @@ def _parse_upstream_ts(ts_raw: Any) -> Optional[float]:
 
 def fetch_live_nse_option_chain() -> Optional[Dict[str, Any]]:
     """
-    Fetches real-time NSE Nifty option chain with live tick LTP, Delta, IV, and strike-level OI.
+    Fetches real-time NSE Nifty option chain with live tick LTP, Bid, Ask, and strike-level OI.
+    Prefers official Fyers v3 option chain when configured, falling back to NSE relay.
     Zero third-party library dependencies (pure urllib).
     """
+    if getattr(config, "ENABLE_FYERS_DATA", True):
+        try:
+            import fyers_connector
+            if fyers_connector.is_configured():
+                fy_chain = fyers_connector.fetch_option_chain(strikecount=15)
+                if fy_chain:
+                    return fy_chain
+                logger.warning("[OPTION SHIELD] Fyers option chain unavailable; falling back to NSE relay.")
+        except Exception as fy_err:
+            logger.warning(f"[OPTION SHIELD] Fyers option chain error ({fy_err}); falling back to NSE relay.")
+
     url = "https://api.niftypapertrade.in/api/market/optionchain/NIFTY"
     req = urllib.request.Request(
         url,
@@ -415,6 +427,12 @@ def get_oi_snapshot(
             if live:
                 live.setdefault("is_simulated", False)
                 live.setdefault("fetched_at", now_after)
+                live.setdefault("source", "nse_relay")
+                try:
+                    import market_recorder
+                    market_recorder.record_option_snapshot(live)
+                except Exception as rec_err:
+                    logger.debug(f"Option snapshot recording skipped: {rec_err}")
                 with _snapshot_lock:
                     _cached_data = live
                     _last_fetch_time = now_after

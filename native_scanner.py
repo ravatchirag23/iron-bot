@@ -70,16 +70,37 @@ class NativeMarketScanner:
         self.last_position = 0 # 1 = Long/CE, -1 = Short/PE
         self.last_spot = 0.0
         self.last_spot_ts = 0.0
+        self.data_source = "yahoo"
         self.is_running = False
         self._last_feed_alert_ts = 0.0
 
     def fetch_intraday_candles(self) -> List[Dict[str, float]]:
         """
-        Fetches official 5m candles for NIFTY 50 (^NSEI) matching GoCharting 5m chart 1:1.
-        Fetches a 5-day rolling window to guarantee warm EMA(20) and ATR(10) buffers starting
+        Fetches official 5m candles for NIFTY 50 matching GoCharting 5m chart 1:1.
+        Prefers Fyers official broker feed when configured; gracefully falls back to Yahoo Finance.
+        Fetches a multi-day rolling window to guarantee warm EMA(20) and ATR(10) buffers starting
         at 09:15 AM every session, eliminating morning cold-start blindness.
-        Zero external library dependencies.
         """
+        if getattr(config, "ENABLE_FYERS_DATA", True):
+            try:
+                import fyers_connector
+                import market_recorder
+                if fyers_connector.is_configured():
+                    fyers_candles = fyers_connector.fetch_intraday_candles_5m(days=7)
+                    if len(fyers_candles) >= 25:
+                        self.data_source = "fyers"
+                        cutoff = int(time.time()) - 300
+                        closed_bars = [c for c in fyers_candles if int(c.get("time", 0)) <= cutoff]
+                        if closed_bars:
+                            try:
+                                market_recorder.upsert_candles("NSE:NIFTY50-INDEX", "5", closed_bars, source="fyers")
+                            except Exception as rec_err:
+                                logger.debug(f"[SCANNER] Candle recording skipped: {rec_err}")
+                        return fyers_candles
+                    logger.warning("[SCANNER] Fyers returned insufficient 5m candles; falling back to Yahoo Finance.")
+            except Exception as fy_err:
+                logger.warning(f"[SCANNER] Fyers 5m feed failed ({fy_err}); falling back to Yahoo Finance.")
+
         url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=5m&range=5d"
         req = urllib.request.Request(url, headers=HEADERS)
         try:
@@ -126,6 +147,16 @@ class NativeMarketScanner:
                     "close": round(fc, 2)
                 })
 
+            if candles:
+                self.data_source = "yahoo"
+                try:
+                    import market_recorder
+                    cutoff = int(time.time()) - 300
+                    closed_bars = [c for c in candles if int(c.get("time", 0)) <= cutoff]
+                    if closed_bars:
+                        market_recorder.upsert_candles("^NSEI", "5", closed_bars, source="yahoo")
+                except Exception:
+                    pass
             return candles
         except Exception as e:
             logger.warning(f"[SCANNER] Failed to fetch live 5m candles: {e}")

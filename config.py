@@ -231,6 +231,14 @@ DHAN_CLIENT_ID = os.environ.get("DHAN_CLIENT_ID", "")
 DHAN_ACCESS_TOKEN = os.environ.get("DHAN_ACCESS_TOKEN", "")
 ENABLE_DHAN_BROKER = os.environ.get("ENABLE_DHAN_BROKER", "1") == "1"
 
+# Fyers API v3 (Official Market Data & Option Chain Feed — Read-Only Paper Mode)
+FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "")
+FYERS_SECRET_KEY = os.environ.get("FYERS_SECRET_KEY", "")
+FYERS_REDIRECT_URI = os.environ.get("FYERS_REDIRECT_URI", "https://trade.fyers.in/api-login/redirect-uri/index.html")
+FYERS_PIN = os.environ.get("FYERS_PIN", "")
+FYERS_ACCESS_TOKEN = os.environ.get("FYERS_ACCESS_TOKEN", "")
+ENABLE_FYERS_DATA = os.environ.get("ENABLE_FYERS_DATA", "1") == "1"
+
 EC2_PUBLIC_IP = os.environ.get("EC2_PUBLIC_IP", "3.104.77.17")
 WEBHOOK_SECRET = os.environ.get("IRON_BOT_SECRET", "")
 ALLOW_LIVE_ORDERS = os.environ.get("ALLOW_LIVE_ORDERS", "0") == "1"
