@@ -42,12 +42,15 @@ class TestFyersConnector(unittest.TestCase):
         os.environ["IRON_BOT_DB_PATH"] = self.db_path
         os.environ["IRON_BOT_MARKET_DB_PATH"] = self.mdb_path
         database.init_db()
+        market_recorder.close_pooled_connections()
         market_recorder._initialized_paths.clear()
         market_recorder._last_snap_record_ts = 0.0
+        fyers_connector.reset_chain_stall_tracker()
         for k in ("FYERS_APP_ID", "FYERS_SECRET_KEY", "FYERS_ACCESS_TOKEN", "FYERS_REDIRECT_URI"):
             os.environ.pop(k, None)
 
     def tearDown(self):
+        market_recorder.close_pooled_connections()
         for k in ("FYERS_APP_ID", "FYERS_SECRET_KEY", "FYERS_ACCESS_TOKEN", "FYERS_REDIRECT_URI"):
             os.environ.pop(k, None)
 

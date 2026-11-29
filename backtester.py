@@ -253,8 +253,8 @@ def run_historical_replay(
 
     spread = float(getattr(config, "BID_ASK_FRICTION_POINTS", 0.6))
     sl_pts = float(sl_points_override) if sl_points_override is not None else 15.0  # Dynamic Greek default (ATR=22, VIX=15, d=0.5)
-    base_target_pts = float(target_points_override) if target_points_override is not None else float(getattr(config, "DEFAULT_TARGET_POINTS", 14.0))
-    midday_target_pts = float(target_points_override) if target_points_override is not None else float(getattr(config, "MIDDAY_SCALP_TARGET_POINTS", 11.0))
+    base_target_pts = float(target_points_override) if target_points_override is not None else round(max(1.8 * sl_pts, 20.0), 1)
+    midday_target_pts = float(target_points_override) if target_points_override is not None else round(max(1.8 * sl_pts, 20.0), 1)
 
     raw_signals = 0
     rejections: Dict[str, int] = {}
@@ -324,8 +324,10 @@ def run_historical_replay(
             # 3. Conservative SL FIRST (worst-case intra-bar order)
             if opt_low <= t["sl"]:
                 exit_px = round(max(0.05, t["sl"] - spread), 2)
-                if t["sl"] >= t["entry_ask"] - 1e-6:
+                if t["sl"] > t["entry_ask"]:
                     r_tag = "TRAILING_SL_HIT"
+                elif t["sl"] >= t["entry_ask"] - 1e-6:
+                    r_tag = "COST_LOCK_SL_HIT"
                 elif t["milestone"] >= 1 and t["sl"] > (t["entry_ask"] - 10.0):
                     r_tag = "SOFT_BUFFER_SL_HIT"
                 else:

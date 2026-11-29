@@ -436,7 +436,9 @@ class TestTradeParametersAndDynamicCap(unittest.TestCase):
     def test_default_target_points_14(self):
         with patch.object(config, "get_now_ist", return_value=MOCK_1015_AM):
             res = risk_manager.calculate_trade_parameters({"spot": 25200.0, "signal": "BUY_CE", "entry_price": 200.0})
-            self.assertEqual(round(res["target_price"] - res["entry_price"], 1), 14.0)
+            sl_pts = round(res["entry_price"] - res["sl_price"], 1)
+            tp_pts = round(res["target_price"] - res["entry_price"], 1)
+            self.assertGreaterEqual(tp_pts, max(round(1.8 * sl_pts, 1), 20.0))
 
     def test_midday_scalp_target_points_11(self):
         with patch.object(config, "get_now_ist") as mock_now:
@@ -444,7 +446,9 @@ class TestTradeParametersAndDynamicCap(unittest.TestCase):
             mock_obj.time.return_value = time(12, 0)
             mock_now.return_value = mock_obj
             res = risk_manager.calculate_trade_parameters({"spot": 25200.0, "signal": "BUY_CE", "entry_price": 200.0})
-            self.assertEqual(round(res["target_price"] - res["entry_price"], 1), 11.0)
+            sl_pts = round(res["entry_price"] - res["sl_price"], 1)
+            tp_pts = round(res["target_price"] - res["entry_price"], 1)
+            self.assertGreaterEqual(tp_pts, max(round(1.8 * sl_pts, 1), 20.0))
 
     def test_bid_ask_friction_added(self):
         res = risk_manager.calculate_trade_parameters({"spot": 25200.0, "signal": "BUY_CE", "entry_price": 200.0})

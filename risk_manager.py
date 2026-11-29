@@ -120,7 +120,12 @@ def resolve_entry_premium(signal_data: Dict[str, Any]) -> Dict[str, Any]:
         "age_seconds": float(quote.get("age_seconds", 0.0)),
     }
 
-def validate_signal_armor(signal_data: Dict[str, Any]) -> Tuple[bool, str]:
+def validate_signal_armor(
+    signal_data: Dict[str, Any],
+    allow_active_reversal: bool = False,
+    resolved_premium: Optional[Dict[str, Any]] = None,
+    out_resolved: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
     """
     Runs all 13 Iron Armor Rules.
     Returns (True, "APPROVED") or (False, "REJECTION_REASON").
@@ -171,10 +176,25 @@ def validate_signal_armor(signal_data: Dict[str, Any]) -> Tuple[bool, str]:
         database.lock_system_today(f"Daily loss limit (-₹{max_loss}) hit")
         return False, f"Daily max loss (-₹{max_loss}) hit. Capital protection active!"
 
-    # 4. Active Trade Check (No overlapping / duplicate trades)
+    # 4. Active Trade Check (No overlapping / duplicate trades; allow validated opposite reversals only)
     active = database.get_active_trade()
+    released_margin = 0.0
     if active:
-        return False, f"Already in active trade #{active['id']} on {active['symbol']}. No concurrent entries!"
+        if allow_active_reversal:
+            active_is_ce = not _is_put_signal(active["symbol"])
+            incoming_is_pe = _is_put_signal(raw_sig_val)
+            is_opposite = (active_is_ce and incoming_is_pe) or (not active_is_ce and not incoming_is_pe)
+            if not is_opposite:
+                return False, f"Already in active trade #{active['id']} on {active['symbol']}. No concurrent entries!"
+            try:
+                released_margin = round(
+                    float(active.get("entry_price") or 0.0) * int(active.get("quantity") or getattr(config, "DEFAULT_LOT_SIZE", 65)),
+                    2,
+                )
+            except (TypeError, ValueError):
+                released_margin = 0.0
+        else:
+            return False, f"Already in active trade #{active['id']} on {active['symbol']}. No concurrent entries!"
 
     # 5. Market Hours Check (Rule 3)
     # Allows bypass if testing flag provided
@@ -246,23 +266,27 @@ def validate_signal_armor(signal_data: Dict[str, Any]) -> Tuple[bool, str]:
             # High/Close not provided: safely treat oversized candle as exhaustion
             return False, f"Exhaustion candle detected ({candle_range:.1f} pts > {max_range} pts max). Do not buy top!"
 
-    # 9. Capital & Wallet Margin Protection (Rule 15: ₹50K Wallet Cap)
+    # 9. Capital & Wallet Margin Protection
     wallet = database.get_wallet_stats()
+    wallet_cap = float(wallet.get("initial_capital") or getattr(config, "INITIAL_WALLET_CAPITAL", 100000.0))
     if wallet.get("is_preservation_triggered", False):
         database.lock_system_today(f"Capital preservation floor reached (₹{wallet['current_balance']:,.2f} <= ₹{wallet['preservation_floor']:,.2f})")
         return False, f"Capital Preservation Circuit Breaker: Wallet balance (₹{wallet['current_balance']:,.2f}) hit floor (₹{wallet['preservation_floor']:,.2f}). Trading locked to protect capital!"
 
     try:
-        resolved_prem = resolve_entry_premium(signal_data)
+        resolved_prem = resolved_premium if isinstance(resolved_premium, dict) else resolve_entry_premium(signal_data)
     except PremiumUnavailableError as e:
         return False, f"NO_LIVE_PREMIUM: {e}"
+    if out_resolved is not None and isinstance(resolved_prem, dict):
+        out_resolved.update(resolved_prem)
 
     est_premium = float(resolved_prem["ask"]) if resolved_prem.get("source") == "chain" else float(resolved_prem["ltp"])
     # Margin must reflect the actual lot quantity executed by calculate_trade_parameters()
     exec_qty = int(getattr(config, "DEFAULT_LOT_SIZE", 65))
     required_margin = round(est_premium * exec_qty, 2)
-    if required_margin > wallet["available_margin"]:
-        return False, f"Insufficient Wallet Capital: Required margin ₹{required_margin:,.2f} > Available margin ₹{wallet['available_margin']:,.2f} in ₹50K Account!"
+    effective_avail = float(wallet["available_margin"]) + released_margin
+    if required_margin > effective_avail:
+        return False, f"Insufficient Wallet Capital: Required margin ₹{required_margin:,.2f} > Available margin ₹{effective_avail:,.2f} in ₹{wallet_cap:,.0f} Account!"
 
     max_margin_allowed = wallet["current_balance"] * getattr(config, "MAX_MARGIN_PER_TRADE_PCT", 0.50)
     if required_margin > max_margin_allowed:
@@ -410,7 +434,40 @@ def get_vix_adaptive_brackets() -> Tuple[float, float, str]:
     else:
         return 7.0, 22.0, f"NORMAL_VIX ({vix:.1f}) -> 22 pt TP / 7 pt SL"
 
-def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
+def check_atomic_entry_limits(signal_type: str, required_margin: float = 0.0) -> Tuple[bool, str]:
+    """Fast zero-HTTP DB safety re-check executed strictly inside engine.lock before trade commit."""
+    stats = database.get_today_stats()
+    if stats.get("is_locked", 0) == 1:
+        return False, f"System is LOCKED for today ({stats.get('lock_reason', 'Limit reached')})"
+
+    max_trades = getattr(config, "get_max_daily_trades", lambda: config.MAX_DAILY_TRADES)()
+    if (stats.get("trade_count") or 0) >= max_trades:
+        database.lock_system_today(f"Max daily trades limit ({max_trades}) reached")
+        return False, f"Max daily trade limit ({max_trades}) reached. Zero overtrading!"
+
+    max_loss = getattr(config, "get_max_daily_loss", lambda: config.MAX_DAILY_LOSS_RUPEES)()
+    if float(stats.get("total_pnl_rupees") or 0.0) <= -max_loss:
+        database.lock_system_today(f"Daily loss limit (-₹{max_loss}) hit")
+        return False, f"Daily max loss (-₹{max_loss}) hit. Capital protection active!"
+
+    active = database.get_active_trade()
+    if active:
+        return False, f"Concurrent active trade #{active['id']} on {active['symbol']} detected"
+
+    if required_margin > 0.0:
+        wallet = database.get_wallet_stats()
+        wallet_cap = float(wallet.get("initial_capital") or getattr(config, "INITIAL_WALLET_CAPITAL", 100000.0))
+        if wallet.get("is_preservation_triggered", False):
+            return False, "Capital Preservation Circuit Breaker triggered"
+        if required_margin > float(wallet["available_margin"]):
+            return False, f"Insufficient Wallet Capital in ₹{wallet_cap:,.0f} Account!"
+    return True, "APPROVED"
+
+
+def calculate_trade_parameters(
+    signal_data: Dict[str, Any],
+    resolved_premium: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Calculates ATM Strike, Micro-SL, Target, and Quantity."""
     spot = float(signal_data.get("spot", 25050.0))
     raw_signal = signal_data.get("signal", "BUY_CE").upper()
@@ -419,7 +476,7 @@ def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
     is_call = not _is_put_signal(raw_signal)
     signal_type = "BUY_CE" if is_call else "BUY_PE"
 
-    prem = resolve_entry_premium(signal_data)
+    prem = resolved_premium if isinstance(resolved_premium, dict) and "ltp" in resolved_premium else resolve_entry_premium(signal_data)
     entry_premium = float(prem["ltp"])
     ask_fill = float(prem["ask"])
     delta = float(prem["delta"])
@@ -486,35 +543,27 @@ def calculate_trade_parameters(signal_data: Dict[str, Any]) -> Dict[str, Any]:
             is_runner = False
             runner_reason = ""
             
-    # Micro-SL and Target Engineering
-    # On normal days, clamp target to realistic Hit & Run (+14.0 pts) to lock high win rate (60%+)
-    # On confluence runner days, preserve full dynamic Greek target (+26+ pts) for ratchet trailing
-    base_tp = target_points
-    if not is_runner:
-        target_points = getattr(config, "DEFAULT_TARGET_POINTS", 14.0)
-
-    # If within midday window, use rapid scalp target (+11.0 pts)
-    now_t = config.get_now_ist().time()
-    midday_start = getattr(config, "MIDDAY_START_TIME", time(11, 30))
-    midday_end = getattr(config, "MIDDAY_END_TIME", time(13, 15))
-    if midday_start <= now_t <= midday_end:
-        target_points = getattr(config, "MIDDAY_SCALP_TARGET_POINTS", 11.0)
-
+    # Positive-expectancy Target Engineering (P1-6): enforce minimum 1:1.8 R:R and >= 20 pt floor
+    # Avoids clamping targets below SL distances (which forced >60.4% break-even win rates)
+    min_scaled_tp = round(max(1.8 * float(sl_points), 20.0), 1)
+    base_tp = round(float(target_points), 1)
+    target_points = round(max(base_tp, min_scaled_tp), 1)
     if target_points != base_tp:
-        vix_regime = f"{vix_regime} (Active TP clamped to +{target_points:.1f}pts)"
+        vix_regime = f"{vix_regime} (TP scaled to +{target_points:.1f}pts >= 1.8x SL)"
 
     sl_price = round(ask_fill - sl_points, 2)
     target_price = round(ask_fill + target_points, 2)
-    
+    fallback_tp = round(max(float(getattr(config, "DEFAULT_TARGET_POINTS", 27.0)), min_scaled_tp), 1)
+
     # Sanity Guardrail: SL must ALWAYS be below entry for BUY positions
     if sl_price >= ask_fill:
         logger.warning(f"⚠️ Inverted SL detected! sl={sl_price} >= entry={ask_fill}. sl_points={sl_points}. Forcing fallback SL.")
         sl_price = round(ask_fill - config.DEFAULT_MICRO_SL_POINTS, 2)
-        target_price = round(ask_fill + config.DEFAULT_TARGET_POINTS, 2)
-        
+        target_price = round(ask_fill + fallback_tp, 2)
+
     if target_price <= ask_fill:
         logger.warning(f"⚠️ Inverted Target detected! target={target_price} <= entry={ask_fill}. Forcing fallback Target.")
-        target_price = round(ask_fill + config.DEFAULT_TARGET_POINTS, 2)
+        target_price = round(ask_fill + fallback_tp, 2)
     
     return {
         "signal_type": "BUY_CE" if is_call else "BUY_PE",

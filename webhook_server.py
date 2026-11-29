@@ -52,14 +52,30 @@ _SENSITIVE_KEYS = frozenset({
     "password", "api_key", "mpin", "totp_secret", "authorization"
 })
 _SECRET_QUERY_RE = re.compile(r'([?&](?:secret|key|token)=)[^&\s"]+', re.IGNORECASE)
+_FORM_SECRET_RE = re.compile(
+    r'(^|&)(secret|webhook_secret|token|access_token|password|api_key|mpin|totp_secret|authorization)=([^&\s]+)',
+    re.IGNORECASE,
+)
+_JSON_SECRET_RE = re.compile(
+    r'(["\'](?:secret|webhook_secret|token|access_token|password|api_key|mpin|totp_secret|authorization)["\']\s*:\s*["\'])([^"\']+)(["\'])',
+    re.IGNORECASE,
+)
 _EXIT_RE = re.compile(
     r"(?:^|[^A-Z])(?:EXIT|CLOSE_POSITION|SQUARE_OFF|FORCE_EXIT|CLOSE\s+(?:ALL|POSITION|TRADE|CE|PE|BUY|SELL)|^CLOSE$)(?:$|[^A-Z])",
     re.IGNORECASE,
 )
 
 
+def _redact_string(val: str) -> str:
+    """Masks sensitive parameters inside raw query/form/JSON text payloads."""
+    masked = _SECRET_QUERY_RE.sub(r"\1***REDACTED***", val)
+    masked = _FORM_SECRET_RE.sub(r"\1\2=***REDACTED***", masked)
+    masked = _JSON_SECRET_RE.sub(r"\1***REDACTED***\3", masked)
+    return masked
+
+
 def _redact_payload(obj: Any) -> Any:
-    """Recursively masks sensitive keys so secrets never land in iron_bot.log or audit_logs."""
+    """Recursively masks sensitive keys and string payloads so secrets never land in iron_bot.log or audit_logs."""
     if isinstance(obj, dict):
         return {
             k: ("***REDACTED***" if str(k).lower() in _SENSITIVE_KEYS else _redact_payload(v))
@@ -67,6 +83,8 @@ def _redact_payload(obj: Any) -> Any:
         }
     if isinstance(obj, list):
         return [_redact_payload(v) for v in obj]
+    if isinstance(obj, str):
+        return _redact_string(obj)
     return obj
 _glitch_state: Dict[str, Any] = {"trade_id": None, "count": 0}
 _feed_down_alert_state: Dict[str, float] = {"ts": 0.0}
@@ -329,6 +347,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             health = get_health()
             self._send_json(200 if health.get("db_ok") else 503, health)
         elif path == "/api/live_state":
+            if not self._guard():
+                return
             import dashboard
             state = dashboard.get_live_dashboard_state()
             self._send_json(200, state)
@@ -345,6 +365,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             candles = macro_radar.fetch_candles(symbol, interval, range_param)
             self._send_json(200, {"symbol": symbol, "candles": candles})
         elif path == "/trades":
+            if not self._guard():
+                return
             trades = database.get_all_trades(50)
             self._send_json(200, {"trades": trades})
         elif path in ("/test_telegram", "/api/test_telegram"):
@@ -359,12 +381,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             macro_radar.send_morning_briefing()
             self._send_json(200, data)
         elif path == "/option_chain":
+            if not self._guard():
+                return
             data = option_chain_shield.get_oi_snapshot()
             self._send_json(200, data)
         elif path == "/dhan":
+            if not self._guard():
+                return
             data = dhan_connector.get_connection_status()
             self._send_json(200, data)
         elif path == "/fyers":
+            if not self._guard():
+                return
             data = fyers_connector.get_connection_status()
             data["market_recorder"] = market_recorder.get_recording_stats()
             self._send_json(200, data)
@@ -373,9 +401,11 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 return
             dhan_res = dhan_connector.run_8am_handshake(force=True)
             angel_res = angel_connector.run_8am_handshake(force=True)
+            fyers_res = fyers_connector.run_8am_handshake(force=True)
             combined = dict(dhan_res) if isinstance(dhan_res, dict) else {}
             combined["dhan"] = dhan_res
             combined["angel"] = angel_res
+            combined["fyers"] = fyers_res
             self._send_json(200, combined)
         elif path == "/update_token":
             if not self._guard():
@@ -505,7 +535,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
 
-                res = paper_engine.engine.force_exit(exit_px, "MANUAL_EXIT_COMMAND", current_spot=spot_hint)
+                res = paper_engine.engine.force_exit(
+                    exit_px,
+                    "MANUAL_EXIT_COMMAND",
+                    current_spot=spot_hint,
+                    apply_friction=(exit_px is not None),
+                )
                 self._send_json(200, {"status": "EXIT_EXECUTED", "details": res})
                 return
 
@@ -588,6 +623,82 @@ class WebhookHandler(BaseHTTPRequestHandler):
         # Log arrival with secrets redacted without triggering self-debounce
         database.log_event(f"SIGNAL_RAW_{signal_type}", json.dumps(redacted))
 
+        # 1. Fast pre-check outside lock so same-direction duplicates reject immediately without HTTP I/O
+        active_pre = database.get_active_trade()
+        is_opposite_pre = False
+        if active_pre:
+            active_is_ce = not risk_manager._is_put_signal(active_pre["symbol"])
+            incoming_is_pe = risk_manager._is_put_signal(signal_type)
+            is_opposite_pre = (active_is_ce and incoming_is_pe) or (not active_is_ce and not incoming_is_pe)
+            if not is_opposite_pre:
+                reason = f"Already in active trade #{active_pre['id']} on {active_pre['symbol']}. No concurrent entries!"
+                logger.warning(f"Trade Blocked by Armor: {reason}")
+                telegram_notifier.notify_rejection(reason, signal_data)
+                self._send_json(400, {"status": "REJECTED", "reason": reason})
+                return
+
+        # 2. Run ALL Iron Armor checks & HTTP fetches strictly OUTSIDE paper_engine.engine.lock!
+        resolved_cache: Dict[str, Any] = {}
+        try:
+            is_approved, reason = risk_manager.validate_signal_armor(
+                signal_data,
+                allow_active_reversal=is_opposite_pre,
+                out_resolved=resolved_cache,
+            )
+        except TypeError:
+            is_approved, reason = risk_manager.validate_signal_armor(signal_data)
+        if not is_approved:
+            logger.warning(f"Trade Blocked by Armor (active trade untouched): {reason}")
+            telegram_notifier.notify_rejection(reason, signal_data)
+            self._send_json(400, {"status": "REJECTED", "reason": reason})
+            return
+
+        try:
+            try:
+                trade_params = risk_manager.calculate_trade_parameters(
+                    signal_data,
+                    resolved_premium=(resolved_cache or None),
+                )
+            except TypeError:
+                trade_params = risk_manager.calculate_trade_parameters(signal_data)
+        except risk_manager.PremiumUnavailableError as e:
+            reason = f"NO_LIVE_PREMIUM: {e}"
+            logger.warning(f"Trade Blocked (Feed Unavailable): {reason}")
+            telegram_notifier.notify_rejection(reason, signal_data)
+            self._send_json(400, {"status": "REJECTED", "reason": reason})
+            return
+
+        oi_advisory = ""
+        if getattr(config, "ENABLE_OI_SHIELD", True):
+            try:
+                is_call = not risk_manager._is_put_signal(trade_params["signal_type"])
+                strike = risk_manager.get_atm_strike(trade_params["spot_price"], is_call)
+                oi_eval = option_chain_shield.evaluate_signal_confluence(
+                    trade_params["signal_type"],
+                    trade_params["spot_price"],
+                    strike
+                )
+                oi_advisory = oi_eval.get("advisory", "")
+
+                if getattr(config, "ENFORCE_OI_HARD_FILTER", False) and not oi_eval.get("has_confluence", True):
+                    reason = f"Option Chain Wall Block: {oi_advisory}"
+                    logger.warning(reason)
+                    telegram_notifier.notify_rejection(reason, signal_data)
+                    self._send_json(400, {"status": "REJECTED", "reason": reason})
+                    return
+            except Exception as e:
+                logger.warning(f"Option shield advisory bypassed safely: {e}")
+                oi_advisory = ""
+
+        # Pre-resolve opposite exit price outside engine.lock before atomic reversal
+        rev_exit_price: Optional[float] = None
+        if active_pre and is_opposite_pre:
+            try:
+                rev_exit_price = paper_engine.engine._resolve_option_exit_price(active_pre, fallback_spot=spot_price)
+            except Exception:
+                rev_exit_price = None
+
+        # 3. Acquire paper_engine.engine.lock EXCLUSIVELY for atomic state mutation (zero network I/O!)
         with paper_engine.engine.lock:
             active = database.get_active_trade()
             if active:
@@ -596,48 +707,19 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 is_opposite = (active_is_ce and incoming_is_pe) or (not active_is_ce and not incoming_is_pe)
                 if is_opposite:
                     logger.info(
-                        f"Opposite signal {signal_type} received while holding #{active['id']} {active['symbol']}. Closing old position for reversal!"
+                        f"Opposite signal {signal_type} validated while holding #{active['id']} {active['symbol']}. Closing old position for reversal!"
                     )
-                    paper_engine.engine.force_exit(exit_price=None, reason="INDICATOR_OPPOSITE_SIGNAL", current_spot=spot_price)
+                    paper_engine.engine.force_exit(exit_price=rev_exit_price, reason="INDICATOR_OPPOSITE_SIGNAL", current_spot=spot_price)
+                else:
+                    self._send_json(409, {"status": "REJECTED", "reason": "Concurrent active trade blocked"})
+                    return
 
-            # Iron Armor Rules Validation
-            is_approved, reason = risk_manager.validate_signal_armor(signal_data)
-            if not is_approved:
-                logger.warning(f"Trade Blocked by Armor: {reason}")
-                telegram_notifier.notify_rejection(reason, signal_data)
-                self._send_json(400, {"status": "REJECTED", "reason": reason})
-                return
-
-            try:
-                trade_params = risk_manager.calculate_trade_parameters(signal_data)
-            except risk_manager.PremiumUnavailableError as e:
-                reason = f"NO_LIVE_PREMIUM: {e}"
-                logger.warning(f"Trade Blocked (Feed Unavailable): {reason}")
-                telegram_notifier.notify_rejection(reason, signal_data)
-                self._send_json(400, {"status": "REJECTED", "reason": reason})
-                return
-
-            oi_advisory = ""
-            if getattr(config, "ENABLE_OI_SHIELD", True):
-                try:
-                    is_call = not risk_manager._is_put_signal(trade_params["signal_type"])
-                    strike = risk_manager.get_atm_strike(trade_params["spot_price"], is_call)
-                    oi_eval = option_chain_shield.evaluate_signal_confluence(
-                        trade_params["signal_type"],
-                        trade_params["spot_price"],
-                        strike
-                    )
-                    oi_advisory = oi_eval.get("advisory", "")
-
-                    if getattr(config, "ENFORCE_OI_HARD_FILTER", False) and not oi_eval.get("has_confluence", True):
-                        reason = f"Option Chain Wall Block: {oi_advisory}"
-                        logger.warning(reason)
-                        telegram_notifier.notify_rejection(reason, signal_data)
-                        self._send_json(400, {"status": "REJECTED", "reason": reason})
-                        return
-                except Exception as e:
-                    logger.warning(f"Option shield advisory bypassed safely: {e}")
-                    oi_advisory = ""
+            if hasattr(risk_manager, "check_atomic_entry_limits"):
+                req_margin = round(float(trade_params["entry_price"]) * int(trade_params["quantity"]), 2)
+                ok_atomic, why_atomic = risk_manager.check_atomic_entry_limits(signal_type, required_margin=req_margin)
+                if not ok_atomic:
+                    self._send_json(400, {"status": "REJECTED", "reason": why_atomic})
+                    return
 
             database.log_event(f"SIGNAL_ACCEPTED_{signal_type}", json.dumps(redacted))
             trade_id = paper_engine.engine.process_entry(trade_params, oi_advisory=oi_advisory)
@@ -691,22 +773,24 @@ class WebhookHandler(BaseHTTPRequestHandler):
     def handle_reset(self):
         """Resets today's tracker for fresh testing."""
         today_str = config.get_today_ist()
-        with database.db_session() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
-            cursor.execute("UPDATE trades SET status = 'CLOSED' WHERE status = 'ACTIVE'")
-        paper_engine.engine.sync_state()
+        with paper_engine.engine.lock:
+            with database.db_session() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
+                cursor.execute("UPDATE trades SET status = 'CLOSED' WHERE status = 'ACTIVE'")
+            paper_engine.engine.sync_state()
         self._send_json(200, {"status": "RESET_SUCCESSFUL", "message": "Daily limits & active trades cleared for testing"})
 
     def handle_reset_wallet(self):
-        """Initializes or resets the 30-Day ₹50K campaign starting today."""
+        """Initializes or resets the wallet equity campaign starting today under engine.lock."""
         today_str = config.get_today_ist()
-        with database.db_session() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM trades WHERE trade_date = ?", (today_str,))
-            cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
-        database.init_campaign_wallet(initial_capital=config.INITIAL_WALLET_CAPITAL, start_date=today_str)
-        paper_engine.engine.sync_state()
+        with paper_engine.engine.lock:
+            with database.db_session() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM trades WHERE trade_date = ?", (today_str,))
+                cursor.execute("DELETE FROM daily_tracker WHERE trade_date = ?", (today_str,))
+            database.init_campaign_wallet(initial_capital=config.INITIAL_WALLET_CAPITAL, start_date=today_str)
+            paper_engine.engine.sync_state()
         logger.info(f"30-Day Campaign initialized with ₹{config.INITIAL_WALLET_CAPITAL:,.2f} INR wallet cap on {today_str}")
         self._send_json(200, {
             "status": "WALLET_RESET_SUCCESSFUL",
@@ -841,31 +925,56 @@ class WebhookHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(400, res)
 
+def _run_8am_tasks_if_due(now_ist: datetime, last_8am_date: Optional[str]) -> Optional[str]:
+    """Executes pre-market 8:00 AM IST checks on trading weekdays only (Mon-Fri)."""
+    today_str = now_ist.strftime("%Y-%m-%d")
+    if now_ist.hour != 8 or now_ist.weekday() >= 5 or last_8am_date == today_str:
+        return last_8am_date
+
+    logger.info("[DAEMON] Triggering weekday 8:00 AM IST Pre-Market Handshake & Macro Briefing...")
+    try:
+        fyers_connector.run_8am_handshake()
+    except Exception as e:
+        logger.error(f"Fyers handshake error: {e}")
+    try:
+        angel_connector.run_8am_handshake()
+    except Exception as e:
+        logger.error(f"Angel handshake error: {e}")
+    try:
+        macro_radar.send_morning_briefing()
+    except Exception as e:
+        logger.error(f"Macro radar briefing error: {e}")
+    try:
+        database.prune_old_audit_logs(keep_days=30)
+        market_recorder.prune_old_market_data()
+    except Exception as e:
+        logger.warning(f"Pre-market DB retention cleanup warning: {e}")
+    return today_str
+
+
 def start_position_monitor_thread():
     """
     Background daemon:
     1. Monitors active trade every 3s (Gap #1 Protection) via monitor_tick().
-    2. Runs Daily 8:00 AM IST Automated Pre-Market Handshake.
+    2. Runs Daily Weekday 8:00 AM IST Automated Pre-Market Handshake + EOD DB retention pruning.
     """
     def monitor_loop():
         import time as time_lib
-        logger.info("⚡ Background Daemon activated (Position Monitor + 8:00 AM Handshake).")
-        last_8am_date = None
+        logger.info("⚡ Background Daemon activated (Position Monitor + Weekday 8:00 AM Handshake).")
+        last_8am_date: Optional[str] = None
+        last_eod_prune_date: Optional[str] = None
         while True:
             try:
                 now_ist = config.get_now_ist()
+                last_8am_date = _run_8am_tasks_if_due(now_ist, last_8am_date)
                 today_str = now_ist.strftime("%Y-%m-%d")
-                if now_ist.hour == 8 and last_8am_date != today_str:
-                    logger.info("[DAEMON] Triggering 8:00 AM IST Pre-Market Handshake & Macro Briefing...")
+                if now_ist.weekday() < 5 and (now_ist.hour, now_ist.minute) >= (15, 35) and last_eod_prune_date != today_str:
                     try:
-                        angel_connector.run_8am_handshake()
-                    except Exception as e:
-                        logger.error(f"Angel handshake error: {e}")
-                    try:
-                        macro_radar.send_morning_briefing()
-                    except Exception as e:
-                        logger.error(f"Macro radar briefing error: {e}")
-                    last_8am_date = today_str
+                        database.prune_old_audit_logs(keep_days=30)
+                        market_recorder.prune_old_market_data()
+                    except Exception as prune_err:
+                        logger.warning(f"EOD DB retention pruning warning: {prune_err}")
+                    last_eod_prune_date = today_str
 
                 monitor_tick(now_ist=now_ist)
             except Exception as e:

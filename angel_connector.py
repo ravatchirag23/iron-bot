@@ -183,6 +183,85 @@ def route_order_to_broker(trade_params: Dict[str, Any]) -> Dict[str, Any]:
         return {"status": "ERROR", "message": str(e)}
 
 
+def place_sl_order(trade_params: Dict[str, Any]) -> Dict[str, Any]:
+    """Places broker-side SL-M protective stop order (intercepted cleanly in PAPER mode)."""
+    if getattr(config, "PAPER_TRADING_MODE", True):
+        return {
+            "status": "INTERCEPTED",
+            "mode": "PAPER_TRADING",
+            "symbol": trade_params.get("symbol"),
+            "trigger_price": trade_params.get("sl_price"),
+            "broker_pushed": False,
+        }
+    if not getattr(config, "ALLOW_LIVE_ORDERS", False):
+        return {"status": "BLOCKED", "message": "Live SL routing disabled by safety switch"}
+
+    smart_api = get_smart_connect()
+    if not smart_api:
+        return {"status": "ERROR", "message": "Broker not connected"}
+
+    try:
+        sl_px = float(trade_params["sl_price"])
+        order_params = {
+            "variety": "STOPLOSS",
+            "tradingsymbol": trade_params["symbol"],
+            "symboltoken": trade_params.get("symbol_token", ""),
+            "transactiontype": "SELL",
+            "exchange": "NFO",
+            "ordertype": "STOPLOSS_MARKET",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "triggerprice": str(round(sl_px, 2)),
+            "quantity": str(trade_params["quantity"]),
+        }
+        res = smart_api.placeOrder(order_params)
+        logger.info(f"🛡️ [ANGEL ONE] Live SL-M order placed: {res}")
+        return {"status": "SUBMITTED", "broker_response": res}
+    except Exception as e:
+        logger.error(f"[ANGEL ONE] SL-M placement exception: {e}")
+        return {"status": "ERROR", "message": str(e)}
+
+
+def route_exit_to_broker(trade_params: Dict[str, Any], exit_reason: str = "EXIT") -> Dict[str, Any]:
+    """Dispatches live market SELL exit order to Angel One (intercepted cleanly in PAPER mode)."""
+    if getattr(config, "PAPER_TRADING_MODE", True):
+        logger.info(
+            f"[ANGEL SAFETY LOCK] Exit intercepted for {trade_params.get('symbol')} ({exit_reason}). Mode=PAPER."
+        )
+        return {
+            "status": "INTERCEPTED",
+            "mode": "PAPER_TRADING",
+            "symbol": trade_params.get("symbol"),
+            "reason": exit_reason,
+            "broker_pushed": False,
+        }
+    if not getattr(config, "ALLOW_LIVE_ORDERS", False):
+        return {"status": "BLOCKED", "message": "Live exit routing disabled by safety switch"}
+
+    smart_api = get_smart_connect()
+    if not smart_api:
+        return {"status": "ERROR", "message": "Broker not connected"}
+
+    try:
+        order_params = {
+            "variety": "NORMAL",
+            "tradingsymbol": trade_params["symbol"],
+            "symboltoken": trade_params.get("symbol_token", ""),
+            "transactiontype": "SELL",
+            "exchange": "NFO",
+            "ordertype": "MARKET",
+            "producttype": "INTRADAY",
+            "duration": "DAY",
+            "quantity": str(trade_params["quantity"]),
+        }
+        res = smart_api.placeOrder(order_params)
+        logger.info(f"🏁 [ANGEL ONE] Live exit order dispatched ({exit_reason}): {res}")
+        return {"status": "SUBMITTED", "broker_response": res}
+    except Exception as e:
+        logger.error(f"[ANGEL ONE] Live exit exception ({exit_reason}): {e}")
+        return {"status": "ERROR", "message": str(e)}
+
+
 def run_8am_handshake(force: bool = False) -> Dict[str, Any]:
     """
     Daily 8:00 AM IST Pre-Market Automated Handshake for Angel One SmartAPI.

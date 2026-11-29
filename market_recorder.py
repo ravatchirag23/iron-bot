@@ -22,8 +22,51 @@ import config
 logger = logging.getLogger("IronBot.MarketRecorder")
 
 _write_lock = threading.Lock()
+_snap_lock = threading.Lock()
 _initialized_paths: set = set()
 _last_snap_record_ts = 0.0
+_thread_local = threading.local()
+
+
+def _get_pooled_connection(path: str) -> sqlite3.Connection:
+    """Returns a thread-local WAL-configured SQLite connection so PRAGMAs execute once per thread/DB path."""
+    conns: Dict[str, sqlite3.Connection] = getattr(_thread_local, "conns", None)
+    if conns is None:
+        conns = {}
+        _thread_local.conns = conns
+
+    conn = conns.get(path)
+    if conn is not None:
+        try:
+            conn.execute("SELECT 1")
+            return conn
+        except sqlite3.Error:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(path, None)
+
+    conn = sqlite3.connect(path, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA busy_timeout = 15000;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conns[path] = conn
+    return conn
+
+
+def close_pooled_connections() -> None:
+    """Closes any cached SQLite connections on the calling thread cleanly."""
+    conns: Optional[Dict[str, sqlite3.Connection]] = getattr(_thread_local, "conns", None)
+    if not conns:
+        return
+    for conn in list(conns.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conns.clear()
 
 
 def get_market_db_path() -> str:
@@ -43,19 +86,13 @@ def _recording_enabled() -> bool:
 def market_db_session():
     path = get_market_db_path()
     ensure_schema(path)
-    conn = sqlite3.connect(path, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA busy_timeout = 15000;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn = _get_pooled_connection(path)
     try:
         yield conn
         conn.commit()
     except Exception:
         conn.rollback()
         raise
-    finally:
-        conn.close()
 
 
 def ensure_schema(db_path: Optional[str] = None) -> None:
@@ -122,13 +159,32 @@ def ensure_schema(db_path: Optional[str] = None) -> None:
                 ce_bid REAL DEFAULT 0.0,
                 ce_ask REAL DEFAULT 0.0,
                 ce_oi INTEGER DEFAULT 0,
+                ce_oich INTEGER DEFAULT 0,
+                ce_iv REAL DEFAULT 0.0,
+                ce_volume INTEGER DEFAULT 0,
                 pe_ltp REAL DEFAULT 0.0,
                 pe_bid REAL DEFAULT 0.0,
                 pe_ask REAL DEFAULT 0.0,
                 pe_oi INTEGER DEFAULT 0,
+                pe_oich INTEGER DEFAULT 0,
+                pe_iv REAL DEFAULT 0.0,
+                pe_volume INTEGER DEFAULT 0,
                 PRIMARY KEY (snapshot_id, strike)
             );
             """)
+            # Safe schema migrations for existing market_data.db databases
+            for alter_sql in (
+                "ALTER TABLE option_strike_ticks ADD COLUMN ce_oich INTEGER DEFAULT 0",
+                "ALTER TABLE option_strike_ticks ADD COLUMN ce_iv REAL DEFAULT 0.0",
+                "ALTER TABLE option_strike_ticks ADD COLUMN ce_volume INTEGER DEFAULT 0",
+                "ALTER TABLE option_strike_ticks ADD COLUMN pe_oich INTEGER DEFAULT 0",
+                "ALTER TABLE option_strike_ticks ADD COLUMN pe_iv REAL DEFAULT 0.0",
+                "ALTER TABLE option_strike_ticks ADD COLUMN pe_volume INTEGER DEFAULT 0",
+            ):
+                try:
+                    cur.execute(alter_sql)
+                except sqlite3.OperationalError:
+                    pass
             conn.commit()
             _initialized_paths.add(path)
         finally:
@@ -182,34 +238,29 @@ def load_candles(
     resolution: str = "5",
     start_ts: int = 0,
     end_ts: Optional[int] = None,
-    limit: int = 50000,
+    limit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Loads sorted historical candles from market_data.db for backtesting/replay."""
+    """Loads sorted historical candles from market_data.db for backtesting/replay (untruncated by default)."""
     path = get_market_db_path()
     if not os.path.exists(path):
         return []
     ensure_schema(path)
+    clauses = ["symbol = ?", "resolution = ?", "ts >= ?"]
+    params: List[Any] = [symbol, str(resolution), int(start_ts)]
+    if end_ts is not None:
+        clauses.append("ts <= ?")
+        params.append(int(end_ts))
+    sql = (
+        "SELECT ts, open, high, low, close, volume, source "
+        "FROM market_candles "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY ts ASC"
+    )
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
     with market_db_session() as conn:
-        if end_ts is not None:
-            cur = conn.execute(
-                """
-                SELECT ts, open, high, low, close, volume, source
-                FROM market_candles
-                WHERE symbol = ? AND resolution = ? AND ts >= ? AND ts <= ?
-                ORDER BY ts ASC LIMIT ?
-                """,
-                (symbol, str(resolution), int(start_ts), int(end_ts), int(limit)),
-            )
-        else:
-            cur = conn.execute(
-                """
-                SELECT ts, open, high, low, close, volume, source
-                FROM market_candles
-                WHERE symbol = ? AND resolution = ? AND ts >= ?
-                ORDER BY ts ASC LIMIT ?
-                """,
-                (symbol, str(resolution), int(start_ts), int(limit)),
-            )
+        cur = conn.execute(sql, tuple(params))
         return [
             {
                 "time": int(r["ts"]),
@@ -247,11 +298,6 @@ def record_option_snapshot(
         return False
 
     now_ts = time.time()
-    with _write_lock:
-        if not force and (now_ts - _last_snap_record_ts) < max(0.0, float(min_interval_sec)):
-            return False
-        _last_snap_record_ts = now_ts
-
     atm = int(snapshot.get("atm_strike") or (round(spot / 50.0) * 50))
     strikes_map = snapshot.get("strikes") or {}
     atm_rec = strikes_map.get(atm) or strikes_map.get(str(atm)) or {}
@@ -274,71 +320,110 @@ def record_option_snapshot(
     except (TypeError, ValueError):
         vix = 0.0
 
+    with _snap_lock:
+        if not force and (now_ts - _last_snap_record_ts) < max(0.0, float(min_interval_sec)):
+            return False
+
+        with market_db_session() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO option_snapshots (
+                    recorded_at, ts, source, spot, vix, expiry, atm_strike, pcr,
+                    call_wall, put_wall, ce_ltp, ce_bid, ce_ask, ce_oi,
+                    pe_ltp, pe_bid, pe_ask, pe_oi
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    config.get_now_str_ist(),
+                    now_ts,
+                    str(snapshot.get("source") or "nse_relay"),
+                    round(spot, 2),
+                    round(vix, 2),
+                    str(snapshot.get("expiry") or ""),
+                    atm,
+                    float(snapshot.get("pcr") or 1.0),
+                    int(snapshot.get("call_wall_resistance") or 0),
+                    int(snapshot.get("put_wall_support") or 0),
+                    round(ce_ltp, 2),
+                    round(ce_bid, 2),
+                    round(ce_ask, 2),
+                    ce_oi,
+                    round(pe_ltp, 2),
+                    round(pe_bid, 2),
+                    round(pe_ask, 2),
+                    pe_oi,
+                ),
+            )
+            snap_id = cur.lastrowid
+            tick_rows = []
+            for raw_sp, rec in strikes_map.items():
+                try:
+                    sp = int(raw_sp)
+                except (TypeError, ValueError):
+                    continue
+                if abs(sp - atm) > 500 or not isinstance(rec, dict):
+                    continue
+                c = rec.get("CE") or {}
+                p = rec.get("PE") or {}
+                tick_rows.append((
+                    snap_id,
+                    sp,
+                    float(c.get("lastPrice") or 0.0),
+                    float(c.get("bidprice") or 0.0),
+                    float(c.get("askPrice") or 0.0),
+                    int(c.get("openInterest") or 0),
+                    int(c.get("oich") or 0),
+                    float(c.get("impliedVolatility") or 0.0),
+                    int(c.get("volume") or 0),
+                    float(p.get("lastPrice") or 0.0),
+                    float(p.get("bidprice") or 0.0),
+                    float(p.get("askPrice") or 0.0),
+                    int(p.get("openInterest") or 0),
+                    int(p.get("oich") or 0),
+                    float(p.get("impliedVolatility") or 0.0),
+                    int(p.get("volume") or 0),
+                ))
+            if tick_rows:
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO option_strike_ticks (
+                        snapshot_id, strike, ce_ltp, ce_bid, ce_ask, ce_oi, ce_oich, ce_iv, ce_volume,
+                        pe_ltp, pe_bid, pe_ask, pe_oi, pe_oich, pe_iv, pe_volume
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    tick_rows,
+                )
+        # Mutate throttle timestamp ONLY after SQLite transaction commits cleanly
+        _last_snap_record_ts = now_ts
+    return True
+
+
+def prune_old_market_data(keep_snapshot_days: int = 14, keep_1m_days: int = 365) -> Dict[str, int]:
+    """Prunes old option chain ticks/snapshots and ancient 1m bars to keep market_data.db bounded."""
+    path = get_market_db_path()
+    if not os.path.exists(path):
+        return {"deleted_ticks": 0, "deleted_snapshots": 0, "deleted_1m_candles": 0}
+    ensure_schema(path)
+    now_ts = time.time()
+    snap_cutoff = now_ts - max(1, int(keep_snapshot_days)) * 86400.0
+    m1_cutoff = int(now_ts - max(1, int(keep_1m_days)) * 86400.0)
     with market_db_session() as conn:
         cur = conn.cursor()
         cur.execute(
-            """
-            INSERT INTO option_snapshots (
-                recorded_at, ts, source, spot, vix, expiry, atm_strike, pcr,
-                call_wall, put_wall, ce_ltp, ce_bid, ce_ask, ce_oi,
-                pe_ltp, pe_bid, pe_ask, pe_oi
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                config.get_now_str_ist(),
-                now_ts,
-                str(snapshot.get("source") or "nse_relay"),
-                round(spot, 2),
-                round(vix, 2),
-                str(snapshot.get("expiry") or ""),
-                atm,
-                float(snapshot.get("pcr") or 1.0),
-                int(snapshot.get("call_wall_resistance") or 0),
-                int(snapshot.get("put_wall_support") or 0),
-                round(ce_ltp, 2),
-                round(ce_bid, 2),
-                round(ce_ask, 2),
-                ce_oi,
-                round(pe_ltp, 2),
-                round(pe_bid, 2),
-                round(pe_ask, 2),
-                pe_oi,
-            ),
+            "DELETE FROM option_strike_ticks WHERE snapshot_id IN (SELECT id FROM option_snapshots WHERE ts < ?)",
+            (snap_cutoff,),
         )
-        snap_id = cur.lastrowid
-        tick_rows = []
-        for raw_sp, rec in strikes_map.items():
-            try:
-                sp = int(raw_sp)
-            except (TypeError, ValueError):
-                continue
-            if abs(sp - atm) > 500 or not isinstance(rec, dict):
-                continue
-            c = rec.get("CE") or {}
-            p = rec.get("PE") or {}
-            tick_rows.append((
-                snap_id,
-                sp,
-                float(c.get("lastPrice") or 0.0),
-                float(c.get("bidprice") or 0.0),
-                float(c.get("askPrice") or 0.0),
-                int(c.get("openInterest") or 0),
-                float(p.get("lastPrice") or 0.0),
-                float(p.get("bidprice") or 0.0),
-                float(p.get("askPrice") or 0.0),
-                int(p.get("openInterest") or 0),
-            ))
-        if tick_rows:
-            cur.executemany(
-                """
-                INSERT OR REPLACE INTO option_strike_ticks (
-                    snapshot_id, strike, ce_ltp, ce_bid, ce_ask, ce_oi,
-                    pe_ltp, pe_bid, pe_ask, pe_oi
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                tick_rows,
-            )
-    return True
+        del_ticks = cur.rowcount
+        cur.execute("DELETE FROM option_snapshots WHERE ts < ?", (snap_cutoff,))
+        del_snaps = cur.rowcount
+        cur.execute("DELETE FROM market_candles WHERE resolution = '1' AND ts < ?", (m1_cutoff,))
+        del_1m = cur.rowcount
+    return {
+        "deleted_ticks": int(del_ticks or 0),
+        "deleted_snapshots": int(del_snaps or 0),
+        "deleted_1m_candles": int(del_1m or 0),
+    }
 
 
 def get_recording_stats() -> Dict[str, Any]:
@@ -394,7 +479,7 @@ def export_candles_csv(
     resolution: str = "5",
 ) -> int:
     """Exports stored candles to BigQuery/cloud-ready CSV."""
-    candles = load_candles(symbol=symbol, resolution=resolution, limit=500000)
+    candles = load_candles(symbol=symbol, resolution=resolution, limit=None)
     if not candles:
         return 0
     parent = os.path.dirname(os.path.abspath(out_path))

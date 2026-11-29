@@ -304,6 +304,7 @@ class NativeMarketScanner:
                 pos_state = 1
                 if i == eval_idx and candle_timestamp != self.last_candle_time:
                     self.last_candle_time = candle_timestamp
+                    bar_atr = round(float(atr_buy[i]), 2) if atr_buy[i] is not None else 22.0
                     new_signal = {
                         "signal": "BUY_CE",
                         "spot": close,
@@ -313,6 +314,7 @@ class NativeMarketScanner:
                         "candle_low": candles_5m[i]["low"],
                         "candle_close": close,
                         "candle_range": round(candles_5m[i]["high"] - candles_5m[i]["low"], 2),
+                        "atr": bar_atr,
                         "timestamp": candle_timestamp,
                         "is_reversal": buy_signal_confirmed
                     }
@@ -320,6 +322,7 @@ class NativeMarketScanner:
                 pos_state = -1
                 if i == eval_idx and candle_timestamp != self.last_candle_time:
                     self.last_candle_time = candle_timestamp
+                    bar_atr = round(float(atr_sell[i]), 2) if atr_sell[i] is not None else 22.0
                     new_signal = {
                         "signal": "BUY_PE",
                         "spot": close,
@@ -329,6 +332,7 @@ class NativeMarketScanner:
                         "candle_low": candles_5m[i]["low"],
                         "candle_close": close,
                         "candle_range": round(candles_5m[i]["high"] - candles_5m[i]["low"], 2),
+                        "atr": bar_atr,
                         "timestamp": candle_timestamp,
                         "is_reversal": sell_signal_confirmed
                     }
@@ -350,6 +354,7 @@ class NativeMarketScanner:
                 bounced_green = (c_curr["close"] > c_curr["open"]) and (c_curr["close"] > e_curr)
                 if pulled_to_ema and bounced_green and candle_timestamp != getattr(self, "last_pullback_time", 0) and candle_timestamp != self.last_candle_time:
                     self.last_pullback_time = candle_timestamp
+                    pb_atr = round(float(atr_buy[eval_idx]), 2) if atr_buy[eval_idx] is not None else 22.0
                     new_signal = {
                         "signal": "BUY_CE",
                         "spot": c_curr["close"],
@@ -359,6 +364,7 @@ class NativeMarketScanner:
                         "candle_low": c_curr["low"],
                         "candle_close": c_curr["close"],
                         "candle_range": round(c_curr["high"] - c_curr["low"], 2),
+                        "atr": pb_atr,
                         "timestamp": candle_timestamp,
                         "is_reversal": False,
                         "pullback_reentry": True
@@ -371,6 +377,7 @@ class NativeMarketScanner:
                 rejected_red = (c_curr["close"] < c_curr["open"]) and (c_curr["close"] < e_curr)
                 if pulled_to_ema and rejected_red and candle_timestamp != getattr(self, "last_pullback_time", 0) and candle_timestamp != self.last_candle_time:
                     self.last_pullback_time = candle_timestamp
+                    pb_atr = round(float(atr_sell[eval_idx]), 2) if atr_sell[eval_idx] is not None else 22.0
                     new_signal = {
                         "signal": "BUY_PE",
                         "spot": c_curr["close"],
@@ -380,6 +387,7 @@ class NativeMarketScanner:
                         "candle_low": c_curr["low"],
                         "candle_close": c_curr["close"],
                         "candle_range": round(c_curr["high"] - c_curr["low"], 2),
+                        "atr": pb_atr,
                         "timestamp": candle_timestamp,
                         "is_reversal": False,
                         "pullback_reentry": True
@@ -427,65 +435,104 @@ class NativeMarketScanner:
         sig_type = signal_data["signal"]
         logger.info(f"🎯 [AUTONOMOUS ENGINE TRIGGER] Processing native {sig_type} alert...")
 
+        # 1. Fast non-locking pre-check so duplicate same-direction triggers skip HTTP I/O
+        active_pre = database.get_active_trade()
+        is_opposite_pre = False
+        if active_pre:
+            active_is_ce = not risk_manager._is_put_signal(active_pre["symbol"])
+            signal_is_pe = risk_manager._is_put_signal(sig_type)
+            is_opposite_pre = (active_is_ce and signal_is_pe) or (not active_is_ce and not signal_is_pe)
+            if not is_opposite_pre:
+                logger.info(f"Already in active trade #{active_pre['id']} on {active_pre['symbol']}. Ignoring duplicate {sig_type}.")
+                return
+
+        # 2. Validate ALL 14 Iron Armor Rules & perform HTTP quote/OI/macro lookups OUTSIDE engine.lock!
+        resolved_cache: Dict[str, Any] = {}
+        try:
+            is_approved, reason = risk_manager.validate_signal_armor(
+                signal_data,
+                allow_active_reversal=is_opposite_pre,
+                out_resolved=resolved_cache,
+            )
+        except TypeError:
+            # Support 1-arg test mocks of validate_signal_armor
+            is_approved, reason = risk_manager.validate_signal_armor(signal_data)
+        if not is_approved:
+            if "NO_LIVE_PREMIUM" in reason:
+                # Feed down: rewind bar dedup timestamps so next 15s cycle can retry once feed recovers
+                self.last_candle_time = prev_candle_time
+                self.last_pullback_time = prev_pullback_time
+                logger.warning(f"[SCANNER] Live feed unavailable for {sig_type}, will retry: {reason}")
+                now_ts = time.time()
+                if (now_ts - getattr(self, "_last_feed_alert_ts", 0.0)) >= 300.0:
+                    self._last_feed_alert_ts = now_ts
+                    telegram_notifier.notify_rejection(reason, signal_data)
+                return
+            logger.warning(f"[SCANNER] Signal {sig_type} rejected by Iron Armor (active trade preserved): {reason}")
+            telegram_notifier.notify_rejection(reason, signal_data)
+            return
+
+        # 3. Calculate Trade Parameters outside engine.lock (reuses cached quote without duplicate HTTP!)
+        try:
+            try:
+                trade_params = risk_manager.calculate_trade_parameters(
+                    signal_data,
+                    resolved_premium=(resolved_cache or None),
+                )
+            except TypeError:
+                trade_params = risk_manager.calculate_trade_parameters(signal_data)
+        except risk_manager.PremiumUnavailableError as e:
+            self.last_candle_time = prev_candle_time
+            self.last_pullback_time = prev_pullback_time
+            logger.warning(f"[SCANNER] Live feed lost before fill for {sig_type}, will retry: {e}")
+            now_ts = time.time()
+            if (now_ts - getattr(self, "_last_feed_alert_ts", 0.0)) >= 300.0:
+                self._last_feed_alert_ts = now_ts
+                telegram_notifier.notify_rejection(f"NO_LIVE_PREMIUM: {e}", signal_data)
+            return
+
+        # 4. Loosely Coupled Confluence Advisory outside engine.lock
+        oi_advisory = ""
+        try:
+            is_call = not risk_manager._is_put_signal(trade_params["signal_type"])
+            strike = risk_manager.get_atm_strike(trade_params["spot_price"], is_call)
+            oi_eval = option_chain_shield.evaluate_signal_confluence(
+                trade_params["signal_type"],
+                trade_params["spot_price"],
+                strike
+            )
+            oi_advisory = oi_eval.get("advisory", "")
+        except Exception as e:
+            logger.warning(f"Option shield advisory bypassed safely: {e}")
+
+        # Pre-warm opposite trade exit quote outside engine.lock if reversing
+        rev_exit_price: Optional[float] = None
+        if active_pre and is_opposite_pre:
+            try:
+                rev_exit_price = paper_engine.engine._resolve_option_exit_price(active_pre, fallback_spot=spot)
+            except Exception:
+                rev_exit_price = None
+
+        # 5. Acquire engine.lock ONLY for atomic reversal exit + DB entry commit (zero HTTP inside lock)
         with paper_engine.engine.lock:
-            # 1. Check if it's an EXIT command for an existing opposite trade
             active = database.get_active_trade()
             if active:
                 active_is_ce = not risk_manager._is_put_signal(active["symbol"])
                 signal_is_pe = risk_manager._is_put_signal(sig_type)
                 if (active_is_ce and signal_is_pe) or (not active_is_ce and not signal_is_pe):
-                    logger.info(f"Opposite signal {sig_type} detected for active position #{active['id']}. Forcing reversal exit at market option quote!")
-                    paper_engine.engine.force_exit(exit_price=None, reason="UT_BOT_REVERSAL_EXIT", current_spot=spot)
-                    # Position is now closed in DB, proceed to enter opposite direction!
+                    logger.info(f"Opposite signal {sig_type} validated for active position #{active['id']}. Forcing reversal exit at market option quote!")
+                    paper_engine.engine.force_exit(exit_price=rev_exit_price, reason="UT_BOT_REVERSAL_EXIT", current_spot=spot)
                 else:
                     logger.info(f"Already in active trade #{active['id']} on {active['symbol']}. Ignoring duplicate {sig_type}.")
                     return
 
-            # 2. 14 Iron Armor Rules Validation
-            is_approved, reason = risk_manager.validate_signal_armor(signal_data)
-            if not is_approved:
-                if "NO_LIVE_PREMIUM" in reason:
-                    # Feed down: rewind bar dedup timestamps so next 15s cycle can retry once feed recovers
-                    self.last_candle_time = prev_candle_time
-                    self.last_pullback_time = prev_pullback_time
-                    logger.warning(f"[SCANNER] Live feed unavailable for {sig_type}, will retry: {reason}")
-                    now_ts = time.time()
-                    if (now_ts - getattr(self, "_last_feed_alert_ts", 0.0)) >= 300.0:
-                        self._last_feed_alert_ts = now_ts
-                        telegram_notifier.notify_rejection(reason, signal_data)
+            if hasattr(risk_manager, "check_atomic_entry_limits"):
+                req_margin = round(float(trade_params["entry_price"]) * int(trade_params["quantity"]), 2)
+                ok_atomic, why_atomic = risk_manager.check_atomic_entry_limits(sig_type, required_margin=req_margin)
+                if not ok_atomic:
+                    logger.warning(f"[SCANNER] Atomic DB limit check blocked {sig_type}: {why_atomic}")
                     return
-                logger.warning(f"[SCANNER] Signal {sig_type} rejected by Iron Armor: {reason}")
-                telegram_notifier.notify_rejection(reason, signal_data)
-                return
 
-            # 3. Calculate Trade Parameters
-            try:
-                trade_params = risk_manager.calculate_trade_parameters(signal_data)
-            except risk_manager.PremiumUnavailableError as e:
-                self.last_candle_time = prev_candle_time
-                self.last_pullback_time = prev_pullback_time
-                logger.warning(f"[SCANNER] Live feed lost before fill for {sig_type}, will retry: {e}")
-                now_ts = time.time()
-                if (now_ts - getattr(self, "_last_feed_alert_ts", 0.0)) >= 300.0:
-                    self._last_feed_alert_ts = now_ts
-                    telegram_notifier.notify_rejection(f"NO_LIVE_PREMIUM: {e}", signal_data)
-                return
-
-            # 4. Loosely Coupled Confluence Advisory
-            oi_advisory = ""
-            try:
-                is_call = not risk_manager._is_put_signal(trade_params["signal_type"])
-                strike = risk_manager.get_atm_strike(trade_params["spot_price"], is_call)
-                oi_eval = option_chain_shield.evaluate_signal_confluence(
-                    trade_params["signal_type"],
-                    trade_params["spot_price"],
-                    strike
-                )
-                oi_advisory = oi_eval.get("advisory", "")
-            except Exception as e:
-                logger.warning(f"Option shield advisory bypassed safely: {e}")
-
-            # 5. Execute via Paper Engine, record SIGNAL_ACCEPTED debounce event, & persist bar timestamps
             database.log_event(f"SIGNAL_ACCEPTED_{sig_type}", json.dumps(signal_data))
             trade_id = paper_engine.engine.process_entry(trade_params, oi_advisory=oi_advisory)
             if trade_id <= 0:
@@ -496,7 +543,13 @@ class NativeMarketScanner:
                 database.set_config("scanner_last_pullback_time", str(self.last_pullback_time))
             except Exception as e:
                 logger.warning(f"Failed to persist scanner bar timestamps: {e}")
-            logger.info(f"✅ [AUTONOMOUS TRADE EXECUTED] Trade #{trade_id} {trade_params['symbol']} @ ₹{trade_params['entry_price']}")
+        logger.info(f"✅ [AUTONOMOUS TRADE EXECUTED] Trade #{trade_id} {trade_params['symbol']} @ ₹{trade_params['entry_price']}")
+
+    @staticmethod
+    def _is_scanner_active_window(now: Optional[datetime] = None) -> bool:
+        """Returns True only on NSE weekday market hours (Mon-Fri, 09:00-15:59 IST)."""
+        dt = now or config.get_now_ist()
+        return dt.weekday() < 5 and (9 <= dt.hour <= 15)
 
     def start_scanner_thread(self):
         """Runs the native market scanner in a dedicated background daemon thread."""
@@ -510,8 +563,8 @@ class NativeMarketScanner:
             while True:
                 try:
                     now = config.get_now_ist()
-                    # Only scan during Indian market hours
-                    if 9 <= now.hour <= 15:
+                    # Only scan during weekday Indian market hours (Mon-Fri)
+                    if self._is_scanner_active_window(now):
                         self.scan_and_execute_cycle()
                 except Exception as e:
                     logger.warning(f"[SCANNER LOOP ERROR] {e}")

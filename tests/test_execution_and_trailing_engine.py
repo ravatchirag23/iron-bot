@@ -351,7 +351,7 @@ class TestStopLossAndSlippageExecution(unittest.TestCase):
             paper_engine.engine.update_tick(211.5)
             self.assertEqual(paper_engine.engine.milestone_reached, 2)
             res = paper_engine.engine.update_tick(200.0)
-            self.assertEqual(res["reason"], "SOFT_BUFFER_SL_HIT")
+            self.assertEqual(res["reason"], "COST_LOCK_SL_HIT")
 
     def test_initial_sl_dist_reset_on_exit(self):
         self._entry(entry=200.0, sl=185.0)

@@ -10,11 +10,12 @@ import logging
 import math
 import os
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
@@ -26,6 +27,118 @@ FYERS_API_BASE = "https://api-t1.fyers.in/api/v3"
 FYERS_DATA_BASE = "https://api-t1.fyers.in/data"
 DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
+_CHAIN_STATE_LOCK = threading.Lock()
+_CHAIN_STALL_TRACKER: Dict[str, Any] = {"fingerprint": None, "last_change_ts": 0.0, "same_count": 0}
+
+
+def reset_chain_stall_tracker() -> None:
+    """Resets sequential option-chain stall detection state (used by unit tests and fresh reconnects)."""
+    with _CHAIN_STATE_LOCK:
+        _CHAIN_STALL_TRACKER["fingerprint"] = None
+        _CHAIN_STALL_TRACKER["last_change_ts"] = 0.0
+        _CHAIN_STALL_TRACKER["same_count"] = 0
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def _bs_price_and_vega(
+    spot: float,
+    strike: float,
+    t_years: float,
+    sigma: float,
+    is_call: bool,
+    r: float = 0.065,
+) -> Tuple[float, float, float]:
+    """Returns (theoretical_price, delta, vega) using Black-Scholes European option equations."""
+    sqrt_t = math.sqrt(max(1e-6, t_years))
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t_years) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    disc = math.exp(-r * t_years)
+    n_d1 = _norm_cdf(d1)
+    if is_call:
+        price = spot * n_d1 - strike * disc * _norm_cdf(d2)
+        delta = n_d1
+    else:
+        price = strike * disc * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+        delta = n_d1 - 1.0
+    vega = spot * _norm_pdf(d1) * sqrt_t
+    return price, delta, vega
+
+
+def _parse_expiry_dte_years(expiry_str: str) -> float:
+    """Computes positive year-fraction DTE to NSE 15:30 IST expiry close (fallback 3 days)."""
+    now_ist = config.get_now_ist()
+    min_t = 1.0 / (365.0 * 24.0)
+    if not expiry_str or str(expiry_str).strip().lower() == "weekly":
+        return 3.0 / 365.0
+    clean = str(expiry_str).strip()
+    for fmt in ("%d-%m-%Y", "%d-%b-%Y", "%Y-%m-%d"):
+        try:
+            exp_date = datetime.strptime(clean, fmt).date()
+            exp_dt = datetime(exp_date.year, exp_date.month, exp_date.day, 15, 30, 0, tzinfo=config.IST_TIMEZONE)
+            seconds = (exp_dt - now_ist).total_seconds()
+            return max(min_t, seconds / (365.0 * 86400.0))
+        except ValueError:
+            continue
+    return 3.0 / 365.0
+
+
+def compute_bs_delta_and_iv(
+    spot: float,
+    strike: float,
+    dte_years: float,
+    option_price: float,
+    is_call: bool,
+    default_iv_pct: float = 15.0,
+    r: float = 0.065,
+) -> Tuple[float, float]:
+    """
+    Solves Black-Scholes Implied Volatility (%) and computes Delta purely in Python stdlib.
+    Falls back cleanly to default_iv_pct when option price <= intrinsic value or near expiry.
+    """
+    fallback_sigma = max(0.05, min(1.50, float(default_iv_pct) / 100.0 if default_iv_pct > 0 else 0.15))
+    if spot <= 0.0 or strike <= 0.0 or dte_years <= 0.0:
+        return (0.50 if is_call else -0.50), round(fallback_sigma * 100.0, 2)
+
+    intrinsic = max(0.0, spot - strike) if is_call else max(0.0, strike - spot)
+    sigma = fallback_sigma
+    if math.isfinite(option_price) and option_price > intrinsic + 0.05:
+        lo, hi = 0.04, 1.50
+        p_lo, _, _ = _bs_price_and_vega(spot, strike, dte_years, lo, is_call, r)
+        p_hi, _, _ = _bs_price_and_vega(spot, strike, dte_years, hi, is_call, r)
+        if p_lo <= option_price <= p_hi:
+            s = fallback_sigma
+            for _ in range(18):
+                px, _, vega = _bs_price_and_vega(spot, strike, dte_years, s, is_call, r)
+                diff = px - option_price
+                if abs(diff) < 1e-3:
+                    sigma = s
+                    break
+                if diff > 0:
+                    hi = min(hi, s)
+                else:
+                    lo = max(lo, s)
+                if vega > 1e-4:
+                    cand = s - diff / vega
+                    s = cand if (lo < cand < hi) else 0.5 * (lo + hi)
+                else:
+                    s = 0.5 * (lo + hi)
+            else:
+                sigma = 0.5 * (lo + hi)
+
+    _, delta, _ = _bs_price_and_vega(spot, strike, dte_years, sigma, is_call, r)
+    if is_call:
+        delta = max(0.01, min(0.99, delta))
+    else:
+        delta = max(-0.99, min(-0.01, delta))
+    return round(delta, 4), round(sigma * 100.0, 2)
+
 _ssl_ctx = ssl.create_default_context()
 if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
     _ssl_ctx.check_hostname = False
@@ -33,16 +146,16 @@ if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
 
 
 def _get_setting(key: str, default: str = "") -> str:
-    """Reads non-empty value from system_config DB first, then os.environ, then config."""
+    """Reads non-empty value from os.environ FIRST (so .env reloads win), then system_config DB, then config."""
+    env_val = os.environ.get(key)
+    if env_val and env_val.strip():
+        return env_val.strip()
     try:
         db_val = database.get_config(key)
         if db_val and str(db_val).strip():
             return str(db_val).strip()
     except Exception:
         pass
-    env_val = os.environ.get(key)
-    if env_val and env_val.strip():
-        return env_val.strip()
     cfg_val = getattr(config, key, default)
     return str(cfg_val).strip() if cfg_val else default
 
@@ -273,6 +386,40 @@ def get_connection_status() -> Dict[str, Any]:
     }
 
 
+def run_8am_handshake(force: bool = False) -> Dict[str, Any]:
+    """
+    Daily 8:00 AM IST Pre-Market Fyers token check.
+    Fyers access tokens expire at 06:30 AM IST daily; warns on Telegram with /update_token link if invalid.
+    """
+    import telegram_notifier
+
+    logger.info("[FYERS 8AM] Checking daily Fyers API v3 data feed token...")
+    status = get_connection_status()
+    if status.get("connected"):
+        return {
+            "status": "SUCCESS",
+            "connected": True,
+            "fy_id": status.get("fy_id"),
+            "name": status.get("name"),
+        }
+
+    renew_url = f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
+    reason_txt = status.get("status_text", "TOKEN_EXPIRED_NEEDS_LOGIN")
+    msg = (
+        "🚨 *8:00 AM FYERS DATA FEED WARNING*\n\n"
+        f"❌ Fyers token invalid or expired (daily 06:30 AM IST reset) — status: `{reason_txt}`\n"
+        "⚠️ Renew before 09:15 AM IST or Iron Bot will fall back to delayed feeds.\n\n"
+        f"👉 *Renew Fyers / Dhan Token:* {renew_url}"
+    )
+    telegram_notifier.send_telegram_alert(msg)
+    return {
+        "status": "DISCONNECTED",
+        "connected": False,
+        "reason": reason_txt,
+        "renew_url": renew_url,
+    }
+
+
 def fetch_historical_candles(
     symbol: str = "NSE:NIFTY50-INDEX",
     resolution: str = "5",
@@ -316,38 +463,59 @@ def fetch_historical_candles(
             "cont_flag": "1",
         })
         url = f"{FYERS_DATA_BASE}/history?{qs}"
-        status, data, err = _http_json(url, headers=hdrs, timeout=timeout)
-        if status in (401, 403):
-            logger.warning(f"[FYERS] History auth rejected (HTTP {status}); token likely expired.")
-            break
-        if status != 200 or not isinstance(data, dict) or data.get("s") != "ok":
-            code = data.get("code") if isinstance(data, dict) else status
-            msg = data.get("message") if isinstance(data, dict) else err
-            # Code -16 / -17 indicates invalid/expired session token
-            if code in (-16, -17, -15):
-                logger.warning(f"[FYERS] Session invalid (code={code}): {msg}")
+        retry_delays = (1.0, 2.0, 4.0)
+        status, data, err = 0, None, ""
+        auth_aborted = False
+        for attempt in range(len(retry_delays) + 1):
+            status, data, err = _http_json(url, headers=hdrs, timeout=timeout)
+            if status in (401, 403):
+                logger.warning(f"[FYERS] History auth rejected (HTTP {status}); token likely expired.")
+                auth_aborted = True
                 break
-            logger.warning(f"[FYERS] History chunk {cur_start}..{cur_end} failed: {msg or status}")
-        else:
-            for bar in data.get("candles") or []:
-                if not isinstance(bar, (list, tuple)) or len(bar) < 5:
-                    continue
-                try:
-                    ts = int(bar[0])
-                    o, h, l, c = float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4])
-                    v = int(float(bar[5])) if len(bar) > 5 and bar[5] is not None else 0
-                except (TypeError, ValueError):
-                    continue
-                if not all(math.isfinite(x) and x > 0.0 for x in (o, h, l, c)) or h < l:
-                    continue
-                candles_by_ts[ts] = {
-                    "time": ts,
-                    "open": round(o, 2),
-                    "high": round(h, 2),
-                    "low": round(l, 2),
-                    "close": round(c, 2),
-                    "volume": max(0, v),
-                }
+            code = data.get("code") if isinstance(data, dict) else status
+            if code in (-16, -17, -15):
+                msg = data.get("message") if isinstance(data, dict) else err
+                logger.warning(f"[FYERS] Session invalid (code={code}): {msg}")
+                auth_aborted = True
+                break
+            if status == 200 and isinstance(data, dict) and data.get("s") == "ok":
+                break
+
+            is_retryable = status == 429 or status >= 500 or status == 0 or code in (-429, 429)
+            msg = data.get("message") if isinstance(data, dict) else err
+            if is_retryable and attempt < len(retry_delays):
+                wait_s = retry_delays[attempt]
+                logger.warning(
+                    f"[FYERS] History chunk {cur_start}..{cur_end} transient error "
+                    f"(status={status}, code={code}); retrying in {wait_s:.0f}s "
+                    f"(attempt {attempt + 1}/{len(retry_delays)})."
+                )
+                time.sleep(wait_s)
+                continue
+            raise RuntimeError(f"[FYERS] History chunk {cur_start}..{cur_end} failed after retries: {msg or status}")
+
+        if auth_aborted:
+            break
+
+        for bar in data.get("candles") or []:
+            if not isinstance(bar, (list, tuple)) or len(bar) < 5:
+                continue
+            try:
+                ts = int(bar[0])
+                o, h, l, c = float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4])
+                v = int(float(bar[5])) if len(bar) > 5 and bar[5] is not None else 0
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(x) and x > 0.0 for x in (o, h, l, c)) or h < l:
+                continue
+            candles_by_ts[ts] = {
+                "time": ts,
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "close": round(c, 2),
+                "volume": max(0, v),
+            }
 
         chunks += 1
         cur_start = cur_end + timedelta(days=1)
@@ -384,10 +552,38 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
         return None
 
     spot = 0.0
+    exchange_ts: Optional[float] = None
+    for cand_ts_key in ("tt", "timestamp", "ltt", "exch_feed_time"):
+        raw_ex_ts = data.get(cand_ts_key)
+        if raw_ex_ts is not None:
+            try:
+                ts_num = float(raw_ex_ts)
+                if ts_num > 1e12:
+                    ts_num /= 1000.0
+                if math.isfinite(ts_num) and ts_num > 1e9:
+                    exchange_ts = ts_num
+                    break
+            except (TypeError, ValueError):
+                pass
+
     strikes_raw: Dict[int, Dict[str, Any]] = {}
     for row in chain:
         if not isinstance(row, dict):
             continue
+        if exchange_ts is None:
+            for row_ts_key in ("ltt", "tt"):
+                raw_row_ts = row.get(row_ts_key)
+                if raw_row_ts is not None:
+                    try:
+                        rts = float(raw_row_ts)
+                        if rts > 1e12:
+                            rts /= 1000.0
+                        if math.isfinite(rts) and rts > 1e9:
+                            exchange_ts = rts
+                            break
+                    except (TypeError, ValueError):
+                        pass
+
         opt_type = str(row.get("option_type") or "").upper()
         sp_raw = row.get("strike_price")
         if opt_type == "" or sp_raw in (-1, None, 0):
@@ -408,6 +604,7 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
             ask = float(row.get("ask") or 0.0)
             oi = int(float(row.get("oi") or 0))
             oich = int(float(row.get("oich") or 0))
+            vol = int(float(row.get("volume") or 0))
         except (TypeError, ValueError):
             continue
         if sp <= 0 or not math.isfinite(ltp):
@@ -427,6 +624,7 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
             "bidprice": bid_eff,
             "openInterest": max(0, oi),
             "oich": oich,
+            "volume": max(0, vol),
             "symbol": row.get("symbol", ""),
         }
 
@@ -445,6 +643,25 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
             vix_val = 15.0
     except (TypeError, ValueError):
         vix_val = 15.0
+
+    # P1-5: Compute Black-Scholes per-strike Delta & Implied Volatility for accurate ITM/ATM/OTM Greeks
+    dte_years = _parse_expiry_dte_years(nearest_expiry)
+    for sp, rec in strikes_raw.items():
+        for opt_type in ("CE", "PE"):
+            side = rec.get(opt_type) or {}
+            if not side:
+                continue
+            is_c = opt_type == "CE"
+            bs_delta, bs_iv = compute_bs_delta_and_iv(
+                spot=spot,
+                strike=float(sp),
+                dte_years=dte_years,
+                option_price=float(side.get("lastPrice") or 0.0),
+                is_call=is_c,
+                default_iv_pct=vix_val,
+            )
+            side["delta"] = bs_delta
+            side["impliedVolatility"] = bs_iv
 
     total_call_oi = int(float(data.get("callOi") or 0)) or sum(
         (v.get("CE") or {}).get("openInterest", 0) for v in strikes_raw.values()
@@ -469,7 +686,30 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
     ce_ltp = float(ce_info.get("lastPrice") or 0.0)
     pe_ltp = float(pe_info.get("lastPrice") or 0.0)
 
+    # P1-3: Replace blind wall-clock time.time() with exchange_ts + sequential quote-fingerprint tracking
     now_ts = time.time()
+    now_ist = config.get_now_ist()
+    in_mkt = (now_ist.weekday() < 5) and (dt_time(9, 15) <= now_ist.time() <= dt_time(15, 30))
+    fp = (round(spot, 2), round(ce_ltp, 2), round(pe_ltp, 2), total_call_oi, total_put_oi, atm_strike)
+    with _CHAIN_STATE_LOCK:
+        if in_mkt:
+            if _CHAIN_STALL_TRACKER["fingerprint"] == fp:
+                _CHAIN_STALL_TRACKER["same_count"] += 1
+            else:
+                _CHAIN_STALL_TRACKER["fingerprint"] = fp
+                _CHAIN_STALL_TRACKER["last_change_ts"] = now_ts
+                _CHAIN_STALL_TRACKER["same_count"] = 1
+        else:
+            _CHAIN_STALL_TRACKER["fingerprint"] = fp
+            _CHAIN_STALL_TRACKER["last_change_ts"] = now_ts
+            _CHAIN_STALL_TRACKER["same_count"] = 1
+        tracker_ts = float(_CHAIN_STALL_TRACKER["last_change_ts"] or now_ts)
+        frozen_polls = int(_CHAIN_STALL_TRACKER["same_count"])
+
+    effective_upstream_ts = exchange_ts if exchange_ts is not None else tracker_ts
+    if frozen_polls >= 2 and in_mkt:
+        effective_upstream_ts = min(effective_upstream_ts, tracker_ts)
+
     return {
         "spot": round(spot, 2),
         "expiry": nearest_expiry,
@@ -481,10 +721,10 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
         "ce_bid": float(ce_info.get("bidprice") or (round(max(0.05, ce_ltp - 0.6), 2) if ce_ltp > 0 else 0.0)),
         "pe_ask": float(pe_info.get("askPrice") or (round(pe_ltp + 0.6, 2) if pe_ltp > 0 else 0.0)),
         "pe_bid": float(pe_info.get("bidprice") or (round(max(0.05, pe_ltp - 0.6), 2) if pe_ltp > 0 else 0.0)),
-        "ce_delta": 0.50,
-        "pe_delta": -0.50,
-        "ce_iv": round(vix_val, 2),
-        "pe_iv": round(vix_val, 2),
+        "ce_delta": float(ce_info.get("delta") or 0.50),
+        "pe_delta": float(pe_info.get("delta") or -0.50),
+        "ce_iv": float(ce_info.get("impliedVolatility") or round(vix_val, 2)),
+        "pe_iv": float(pe_info.get("impliedVolatility") or round(vix_val, 2)),
         "vix": round(vix_val, 2),
         "call_wall_resistance": int(call_wall_sp),
         "put_wall_support": int(put_wall_sp),
@@ -496,6 +736,7 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
         "sentiment": "🟢 BULLISH (Put Support)" if pcr >= 1.05 else ("🔴 BEARISH (Call Resistance)" if pcr <= 0.85 else "⚪ BALANCED"),
         "source": "fyers",
         "is_simulated": False,
-        "upstream_ts": now_ts,
+        "upstream_ts": effective_upstream_ts,
+        "frozen_polls": frozen_polls,
         "timestamp": config.get_now_str_ist(),
     }

@@ -1974,7 +1974,14 @@ def render_dashboard_html() -> str:
 
         async function syncLiveState() {
             try {
-                const res = await fetch('/api/live_state');
+                let res = await fetch('/api/live_state', { headers: ironHeaders(false, false) });
+                if (res.status === 401 && !window._ironAuthPrompted) {
+                    window._ironAuthPrompted = true;
+                    localStorage.removeItem('iron_bot_secret');
+                    if (getIronKey(true)) {
+                        res = await fetch('/api/live_state', { headers: ironHeaders(false, false) });
+                    }
+                }
                 if (!res.ok) return;
                 const data = await res.json();
                 

@@ -130,7 +130,7 @@ EURO_BLACKOUT_END = time(13, 45)
 MIDDAY_START_TIME = time(11, 30)
 MIDDAY_END_TIME = time(13, 15)
 MIDDAY_MIN_CANDLE_RANGE = 18.0       # Minimum 5m candle range in spot (pts) to allow midday trades
-MIDDAY_SCALP_TARGET_POINTS = 11.0    # Tighter Hit & Run scalp target during active midday momentum
+MIDDAY_SCALP_TARGET_POINTS = 20.0    # Positive-expectancy scalp target floor (respects 1:1.8 R:R)
 
 # Rule 6: Duplicate Webhook Protection (Idempotency)
 DEBOUNCE_WINDOW_SECONDS = 60    # Reject duplicate alerts within 60s
@@ -149,7 +149,7 @@ MAX_SL_PREMIUM_PCT = 0.15           # Max 15% of premium risked on any trade
 MIN_SL_POINTS = 6.0                 # Minimum floor SL points
 MAX_SL_POINTS = None                # Optional ceiling for per-trade Micro-SL; None allows Greek Buchanan model (up to 25 pts)
 DEFAULT_MICRO_SL_POINTS = 14.0      # Fallback baseline SL
-DEFAULT_TARGET_POINTS = 14.0        # Realistic Hit & Run Target (+14 pts, locks ~₹910/lot on normal days)
+DEFAULT_TARGET_POINTS = 27.0        # Positive-expectancy Greek 1:1.8 Target (+27 pts)
 ENABLE_VIX_ADAPTIVE = True          # Scales SL/TP based on India VIX regime
 
 def get_max_sl_points() -> Optional[float]:
@@ -235,13 +235,15 @@ ENABLE_DHAN_BROKER = os.environ.get("ENABLE_DHAN_BROKER", "1") == "1"
 FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "")
 FYERS_SECRET_KEY = os.environ.get("FYERS_SECRET_KEY", "")
 FYERS_REDIRECT_URI = os.environ.get("FYERS_REDIRECT_URI", "https://trade.fyers.in/api-login/redirect-uri/index.html")
-FYERS_PIN = os.environ.get("FYERS_PIN", "")
 FYERS_ACCESS_TOKEN = os.environ.get("FYERS_ACCESS_TOKEN", "")
 ENABLE_FYERS_DATA = os.environ.get("ENABLE_FYERS_DATA", "1") == "1"
 
 EC2_PUBLIC_IP = os.environ.get("EC2_PUBLIC_IP", "3.104.77.17")
 WEBHOOK_SECRET = os.environ.get("IRON_BOT_SECRET", "")
-ALLOW_LIVE_ORDERS = os.environ.get("ALLOW_LIVE_ORDERS", "0") == "1"
+ALLOW_LIVE_ORDERS = os.environ.get("IRON_BOT_ALLOW_LIVE_ORDERS", "0") == "1"
+_RAW_ACTIVE_BROKER = os.environ.get("ACTIVE_BROKER", "NONE").strip().upper()
+ACTIVE_BROKER = _RAW_ACTIVE_BROKER if _RAW_ACTIVE_BROKER in ("NONE", "ANGEL", "DHAN", "FYERS") else "NONE"
+MAX_SLIPPAGE_POINTS = 15.0
 
 # Quote freshness & monitor safety thresholds
 MAX_QUOTE_AGE_SECONDS = float(os.environ.get("MAX_QUOTE_AGE_SECONDS", "20.0"))

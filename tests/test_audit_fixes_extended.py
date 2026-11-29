@@ -176,10 +176,20 @@ class TestScannerAndDirectionExtended(IsolatedAuditTestCase):
             "timestamp": 300,
             "is_reversal": True,
         }
+        # 1. Invalid opposite signal rejected by Iron Armor MUST NOT close active trade (P1-1)
         with patch.object(scanner, "fetch_intraday_candles", return_value=[{"time": 300, "open": 1, "high": 2, "low": 1, "close": 2}] * 25), \
              patch.object(scanner, "evaluate_ut_bot", return_value=(-1, 25120.0, rev_sig)), \
              patch.object(paper_engine.engine, "force_exit", wraps=paper_engine.engine.force_exit) as spy_exit, \
-             patch("risk_manager.validate_signal_armor", return_value=(False, "Rejected after reversal")):
+             patch("risk_manager.validate_signal_armor", return_value=(False, "Market hours check: Too late")):
+            scanner.scan_and_execute_cycle()
+            spy_exit.assert_not_called()
+            self.assertIsNotNone(database.get_active_trade())
+
+        # 2. Valid opposite signal MUST pass current_spot=25120.0 to force_exit and flip direction
+        with patch.object(scanner, "fetch_intraday_candles", return_value=[{"time": 300, "open": 1, "high": 2, "low": 1, "close": 2}] * 25), \
+             patch.object(scanner, "evaluate_ut_bot", return_value=(-1, 25120.0, rev_sig)), \
+             patch.object(paper_engine.engine, "force_exit", wraps=paper_engine.engine.force_exit) as spy_exit, \
+             patch("risk_manager.validate_signal_armor", return_value=(True, "APPROVED")):
             scanner.scan_and_execute_cycle()
             spy_exit.assert_called_once()
             self.assertEqual(spy_exit.call_args.kwargs.get("current_spot"), 25120.0)

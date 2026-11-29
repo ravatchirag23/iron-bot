@@ -229,6 +229,69 @@ def route_order_to_broker(trade_params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def place_sl_order(trade_params: Dict[str, Any]) -> Dict[str, Any]:
+    """Places broker-side SL-M protective stop order on DhanHQ (intercepted cleanly in PAPER mode)."""
+    if getattr(config, "PAPER_TRADING_MODE", True):
+        return {
+            "routed": False,
+            "mode": "PAPER_TRADING",
+            "trigger_price": trade_params.get("sl_price"),
+        }
+    if not getattr(config, "ALLOW_LIVE_ORDERS", False):
+        return {"routed": False, "mode": "LIVE_BLOCKED", "error": "Live SL routing disabled by safety switch"}
+
+    order_payload = {
+        "dhanClientId": getattr(config, "DHAN_CLIENT_ID", ""),
+        "correlationId": f"IRON_SL_{config.get_today_ist()}_{trade_params.get('trade_id')}",
+        "transactionType": "SELL",
+        "exchangeSegment": "NSE_FNO",
+        "productType": "INTRADAY",
+        "orderType": "SL-M",
+        "validity": "DAY",
+        "securityId": str(trade_params.get("security_id", "")),
+        "quantity": int(trade_params.get("quantity", 65)),
+        "price": 0.0,
+        "triggerPrice": float(trade_params.get("sl_price", 0.0)),
+        "disclosedQuantity": 0,
+        "afterMarketOrder": False,
+    }
+    res = _api_post("/orders", order_payload)
+    if res and res.get("orderStatus") in ("TRANSIT", "PENDING", "TRADED"):
+        return {"routed": True, "mode": "LIVE", "broker_order_id": res.get("orderId"), "data": res}
+    return {"routed": False, "mode": "LIVE_FAILED", "error": res or "SL-M order rejected by broker"}
+
+
+def route_exit_to_broker(trade_params: Dict[str, Any], exit_reason: str = "EXIT") -> Dict[str, Any]:
+    """Dispatches live market SELL exit order to DhanHQ (intercepted cleanly in PAPER mode)."""
+    if getattr(config, "PAPER_TRADING_MODE", True):
+        logger.info(
+            f"[DHAN SAFETY LOCK] Exit intercepted for {trade_params.get('symbol')} ({exit_reason}). Mode=PAPER."
+        )
+        return {"routed": False, "mode": "PAPER_TRADING", "reason": exit_reason}
+    if not getattr(config, "ALLOW_LIVE_ORDERS", False):
+        return {"routed": False, "mode": "LIVE_BLOCKED", "error": "Live exit routing disabled by safety switch"}
+
+    order_payload = {
+        "dhanClientId": getattr(config, "DHAN_CLIENT_ID", ""),
+        "correlationId": f"IRON_EXIT_{config.get_today_ist()}_{trade_params.get('trade_id') or trade_params.get('id')}",
+        "transactionType": "SELL",
+        "exchangeSegment": "NSE_FNO",
+        "productType": "INTRADAY",
+        "orderType": "MARKET",
+        "validity": "DAY",
+        "securityId": str(trade_params.get("security_id", "")),
+        "quantity": int(trade_params.get("quantity", 65)),
+        "price": 0.0,
+        "triggerPrice": 0.0,
+        "disclosedQuantity": 0,
+        "afterMarketOrder": False,
+    }
+    res = _api_post("/orders", order_payload)
+    if res and res.get("orderStatus") in ("TRANSIT", "PENDING", "TRADED"):
+        return {"routed": True, "mode": "LIVE", "broker_order_id": res.get("orderId"), "data": res}
+    return {"routed": False, "mode": "LIVE_FAILED", "error": res or "Exit order rejected by broker"}
+
+
 def update_access_token(new_token: str) -> Dict[str, Any]:
     """
     Dynamically verifies and saves a new access token to SQLite without redeploying.
