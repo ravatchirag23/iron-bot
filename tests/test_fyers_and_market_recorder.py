@@ -26,6 +26,7 @@ import market_recorder
 import native_scanner
 import option_chain_shield
 import webhook_server
+import backtester
 
 
 def _fake_jwt(sub: str) -> str:
@@ -308,6 +309,28 @@ class TestMarketRecorderAndIntegration(unittest.TestCase):
         self.assertIn("fyers_configured", health)
         self.assertIn("market_recorder", health)
         self.assertIn("candles_5m", health["market_recorder"])
+
+    def test_historical_replay_computes_deterministic_metrics_from_db(self):
+        base_ts = 1765000500  # grid-aligned 5m IST epoch
+        bars_5m = []
+        bars_1m = []
+        px = 25000.0
+        for i in range(60):
+            t5 = base_ts + i * 300
+            px = px + (8.0 if i > 28 else (-2.0 if i % 2 == 0 else 2.0))
+            bars_5m.append({"time": t5, "open": px - 3.0, "high": px + 5.0, "low": px - 6.0, "close": px, "volume": 100})
+            for j in range(5):
+                t1 = t5 + j * 60
+                bars_1m.append({"time": t1, "open": px - 1.0, "high": px + 4.0, "low": px - 3.0, "close": px + j * 0.5, "volume": 20})
+        market_recorder.upsert_candles("NSE:NIFTY50-INDEX", "5", bars_5m, source="test")
+        market_recorder.upsert_candles("NSE:NIFTY50-INDEX", "1", bars_1m, source="test")
+
+        res = backtester.run_historical_replay(initial_capital=100000.0, daily_loss_limit=2500.0, max_daily_trades=4)
+        self.assertEqual(res["bars_5m"], 60)
+        self.assertEqual(res["bars_1m"], 300)
+        self.assertGreaterEqual(res["raw_ut_signals"], 1)
+        self.assertEqual(res["params"]["capital"], 100000.0)
+        self.assertEqual(res["params"]["daily_loss_limit"], 2500.0)
 
 
 if __name__ == "__main__":
