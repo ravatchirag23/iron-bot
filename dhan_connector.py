@@ -373,23 +373,25 @@ def run_8am_handshake(force: bool = False) -> Dict[str, Any]:
             telegram_notifier.send_telegram_alert(msg)
             return {"status": "SUCCESS", "validity": validity, "sufficient": True}
         else:
+            renew_url = f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
             msg = (
                 "⚠️ *8:00 AM HANDSHAKE WARNING: TOKEN EXPIRING SOON*\n\n"
                 f"👤 *Client ID:* `{client_id}`\n"
                 f"🔑 *Current Validity:* `{validity}`\n"
                 "⚠️ Token will expire during market hours today!\n\n"
                 "👉 *1-Tap Quick Renew:* Click below to paste new token:\n"
-                f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
+                f"`{renew_url}`"
             )
             telegram_notifier.send_telegram_alert(msg)
             return {"status": "EXPIRING_SOON", "validity": validity, "sufficient": False}
 
     # If completely disconnected / expired
+    renew_url = f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
     msg = (
         "🚨 *8:00 AM PRE-MARKET HANDSHAKE: RED - ACTION REQUIRED*\n\n"
         "❌ DhanHQ Access Token is EXPIRED or Invalid!\n\n"
         "👉 *1-Tap Quick Renew:* Click below to paste new 24h token:\n"
-        f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
+        f"`{renew_url}`"
     )
     telegram_notifier.send_telegram_alert(msg)
     return {"status": "DISCONNECTED", "sufficient": False}

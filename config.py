@@ -237,6 +237,7 @@ FYERS_SECRET_KEY = os.environ.get("FYERS_SECRET_KEY", "")
 FYERS_REDIRECT_URI = os.environ.get("FYERS_REDIRECT_URI", "https://trade.fyers.in/api-login/redirect-uri/index.html")
 FYERS_ACCESS_TOKEN = os.environ.get("FYERS_ACCESS_TOKEN", "")
 ENABLE_FYERS_DATA = os.environ.get("ENABLE_FYERS_DATA", "1") == "1"
+ENABLE_ANGEL_DATA = os.environ.get("ENABLE_ANGEL_DATA", "1") == "1"
 
 EC2_PUBLIC_IP = os.environ.get("EC2_PUBLIC_IP", "3.104.77.17")
 WEBHOOK_SECRET = os.environ.get("IRON_BOT_SECRET", "")
@@ -250,4 +251,63 @@ MAX_QUOTE_AGE_SECONDS = float(os.environ.get("MAX_QUOTE_AGE_SECONDS", "20.0"))
 MONITOR_QUOTE_TTL_SECONDS = float(os.environ.get("MONITOR_QUOTE_TTL_SECONDS", "5.0"))
 GLITCH_MAX_CONSECUTIVE = int(os.environ.get("GLITCH_MAX_CONSECUTIVE", "3"))
 ALLOW_SIMULATED_ENTRY = os.environ.get("ALLOW_SIMULATED_ENTRY", "0") == "1"
+
+# =====================================================================
+# 6. DUAL-SLEEVE STRATEGY CONFIGURATION & YEARLY COMPOUNDING
+# =====================================================================
+# Option A (D1 — Directional Buying on 1L Wallet): 15M BB-KC Squeeze Release + MACD + ADX < 16 + ITM 0.70 Delta
+ACTIVE_STRATEGY_MODE = os.environ.get("ACTIVE_STRATEGY_MODE", "15M_BBKC_ADX16").strip().upper()
+SQUEEZE_TIMEFRAME = "15"
+SQUEEZE_ADX_MAX = 16.0
+SQUEEZE_TARGET_DELTA = 0.70
+SQUEEZE_MAX_OPTION_PREMIUM = 800.0
+SQUEEZE_MIN_OPTION_PREMIUM = 25.0
+SQUEEZE_SL_ATR_MULT = 0.70
+SQUEEZE_SL_MIN_POINTS = 12.0
+SQUEEZE_SL_MAX_POINTS = 35.0
+SQUEEZE_RATCHET_STAGE1_R = 1.4
+SQUEEZE_RATCHET_STAGE1_LOCK_R = 0.4
+SQUEEZE_RATCHET_STAGE2_R = 2.2
+SQUEEZE_RATCHET_TRAIL_R = 0.7
+SQUEEZE_ALLOCATION_PER_LOT = 50000.0
+SQUEEZE_ENABLE_YEARLY_COMPOUNDING = True
+SQUEEZE_ENTRY_START = time(9, 30)
+SQUEEZE_ENTRY_END = time(14, 15)
+
+# Option B (A3 — 0-DTE Expiry-Day Auto-Straddle on Separate 2L Virtual Ledger)
+ENABLE_0DTE_STRADDLE_SLEEVE = os.environ.get("ENABLE_0DTE_STRADDLE_SLEEVE", "1") == "1"
+STRADDLE_INITIAL_CAPITAL = 200000.0
+STRADDLE_ALLOCATION_PER_LOT = 200000.0
+STRADDLE_ENABLE_YEARLY_COMPOUNDING = True
+STRADDLE_ENTRY_START = time(9, 25)
+STRADDLE_ENTRY_END = time(9, 28)
+STRADDLE_LEG_SL_PCT = 0.40
+STRADDLE_EXIT_TIME = time(15, 15)
+
+
+def get_active_strategy_mode() -> str:
+    """Returns active Option A directional strategy ('15M_BBKC_ADX16' or 'UT_BOT')."""
+    try:
+        import database
+        val = database.get_config("active_strategy_mode")
+        if val:
+            mode = val.strip().upper()
+            if mode in ("15M_BBKC_ADX16", "UT_BOT"):
+                return mode
+    except Exception:
+        pass
+    mode = str(globals().get("ACTIVE_STRATEGY_MODE", "15M_BBKC_ADX16")).strip().upper()
+    return mode if mode in ("15M_BBKC_ADX16", "UT_BOT") else "15M_BBKC_ADX16"
+
+
+def get_enable_0dte_straddle() -> bool:
+    """Returns whether Option B 0-DTE straddle sleeve is active (supports DB override)."""
+    try:
+        import database
+        val = database.get_config("enable_0dte_straddle_sleeve")
+        if val is not None:
+            return val.strip().lower() in ("1", "true", "yes")
+    except Exception:
+        pass
+    return bool(globals().get("ENABLE_0DTE_STRADDLE_SLEEVE", True))
 

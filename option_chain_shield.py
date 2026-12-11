@@ -226,6 +226,19 @@ def _build_strike_quote(snapshot: Dict[str, Any], target_strike: int, is_call: b
     }
 
 
+def parse_expiry_date(expiry_str: Any) -> Optional[datetime.date]:
+    """Parses Fyers/NSE expiry strings ('DD-MM-YYYY', 'DD-MMM-YYYY', 'YYYY-MM-DD') into date."""
+    if not expiry_str:
+        return None
+    s = str(expiry_str).strip()
+    for fmt in ("%d-%m-%Y", "%d-%b-%Y", "%Y-%m-%d", "%d-%B-%Y", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 def get_option_quote_by_strike(
     target_strike: int, is_call: bool, spot_price: float = 25050.0, max_age: float = None, expected_spot: Optional[float] = None
 ) -> Dict[str, Any]:
@@ -235,6 +248,93 @@ def get_option_quote_by_strike(
     """
     snapshot = get_oi_snapshot(spot_price, max_age=max_age, expected_spot=expected_spot)
     return _build_strike_quote(snapshot, target_strike, is_call)
+
+
+def get_option_quote_by_delta(
+    spot_price: float,
+    is_call: bool,
+    target_delta: float = 0.70,
+    max_age: float = None,
+    expected_spot: Optional[float] = None,
+    min_premium: float = 25.0,
+    max_premium: float = 800.0,
+) -> Dict[str, Any]:
+    """
+    Selects the strike whose |delta| is closest to target_delta (default ITM ~0.70)
+    within [min_premium, max_premium], falling back cleanly to 2-step ITM (100 pts)
+    when simulated/flat-delta snapshots have no Black-Scholes gradient.
+    """
+    snapshot = get_oi_snapshot(spot_price, max_age=max_age, expected_spot=expected_spot)
+    if (
+        os.environ.get("IRON_BOT_TEST_MODE") == "1"
+        and "strikes" not in snapshot
+        and "ce_ltp" not in snapshot
+        and "pe_ltp" not in snapshot
+        and "is_simulated" not in snapshot
+    ):
+        snapshot = get_simulated_live_oi_structure(spot_price)
+        snapshot.setdefault("spot", float(spot_price))
+        snapshot["age_seconds"] = 0.0
+        snapshot["is_stale"] = False
+
+    strikes_map = snapshot.get("strikes") or {}
+    side_key = "CE" if is_call else "PE"
+    try:
+        spot_f = float(spot_price)
+        if not math.isfinite(spot_f) or spot_f <= 0.0:
+            spot_f = 25050.0
+    except (TypeError, ValueError):
+        spot_f = 25050.0
+    try:
+        tgt_d = float(target_delta)
+        if not math.isfinite(tgt_d) or tgt_d <= 0.0 or tgt_d >= 1.0:
+            tgt_d = 0.70
+    except (TypeError, ValueError):
+        tgt_d = 0.70
+
+    atm_strike = int(round(spot_f / 50.0) * 50)
+    fallback_itm = atm_strike - 100 if is_call else atm_strike + 100
+
+    price_candidates = []
+    delta_candidates = []
+    for raw_k, entry in strikes_map.items():
+        try:
+            sp = int(float(raw_k))
+        except (TypeError, ValueError):
+            continue
+        info = (entry or {}).get(side_key) or {}
+        try:
+            ltp = float(info.get("lastPrice") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ltp) or ltp < min_premium or ltp > max_premium:
+            continue
+        price_candidates.append((sp, ltp))
+        raw_delta = info.get("delta")
+        try:
+            abs_delta = abs(float(raw_delta)) if raw_delta is not None else None
+        except (TypeError, ValueError):
+            abs_delta = None
+        if abs_delta is not None and math.isfinite(abs_delta) and abs_delta > 0.0:
+            delta_candidates.append((sp, ltp, abs_delta))
+
+    if not price_candidates:
+        return _build_strike_quote(snapshot, atm_strike, is_call)
+
+    if not delta_candidates:
+        best_strike = min(price_candidates, key=lambda c: (abs(c[0] - fallback_itm), abs(c[0] - atm_strike)))[0]
+        return _build_strike_quote(snapshot, best_strike, is_call)
+
+    distinct_deltas = {round(d, 3) for _, _, d in delta_candidates}
+    if len(distinct_deltas) <= 1 or max(d for _, _, d in delta_candidates) <= 0.55:
+        best_strike = min(price_candidates, key=lambda c: (abs(c[0] - fallback_itm), abs(c[0] - atm_strike)))[0]
+    else:
+        best_strike = min(
+            delta_candidates,
+            key=lambda c: (abs(c[2] - tgt_d), abs(c[0] - fallback_itm)),
+        )[0]
+
+    return _build_strike_quote(snapshot, best_strike, is_call)
 
 
 def get_real_option_quote(

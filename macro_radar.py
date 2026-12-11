@@ -44,6 +44,8 @@ NEWS_CACHE_TTL = 300.0 # 5 minutes
 
 _candles_cache = {}
 _candles_cache_time = {}
+_yahoo_429_until: Dict[str, float] = {}
+_quote_cache: Dict[str, Tuple[float, float, float]] = {}
 
 _ssl_ctx = ssl.create_default_context()
 if os.environ.get("IRON_BOT_INSECURE_SSL") == "1":
@@ -134,58 +136,87 @@ def fetch_candles(ticker: str = "^NSEI", interval: str = "5m", range_param: str 
     with _cache_lock:
         if cache_key in _candles_cache and (now - _candles_cache_time.get(cache_key, 0)) < 20.0:
             return list(_candles_cache[cache_key])
+        yahoo_blocked = time.monotonic() < _yahoo_429_until.get(cache_key, 0.0)
 
-    try:
-        encoded_ticker = urllib.parse.quote(resolved_ticker, safe="")
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?interval={safe_interval}&range={safe_range}"
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, context=_ssl_ctx, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            result = data["chart"]["result"][0]
-            timestamps = result.get("timestamp") or []
-            quote = result["indicators"]["quote"][0]
-            opens = quote.get("open") or []
-            highs = quote.get("high") or []
-            lows = quote.get("low") or []
-            closes = quote.get("close") or []
-            volumes = quote.get("volume") or []
-            
-            candles = []
-            limit = min(len(timestamps), len(opens), len(highs), len(lows), len(closes))
-            for i in range(limit):
-                o, h, l, c = opens[i], highs[i], lows[i], closes[i]
-                if None in (timestamps[i], o, h, l, c):
-                    continue
-                try:
-                    fo, fh, fl, fc = float(o), float(h), float(l), float(c)
-                except (TypeError, ValueError):
-                    continue
-                if not all(math.isfinite(v) for v in (fo, fh, fl, fc)):
-                    continue
-                vol_raw = volumes[i] if i < len(volumes) else 0
-                candles.append({
-                    "time": int(timestamps[i]),
-                    "open": round(fo, 2),
-                    "high": round(fh, 2),
-                    "low": round(fl, 2),
-                    "close": round(fc, 2),
-                    "volume": int(vol_raw or 0)
-                })
-            if candles:
+    if not yahoo_blocked:
+        try:
+            encoded_ticker = urllib.parse.quote(resolved_ticker, safe="")
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?interval={safe_interval}&range={safe_range}"
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, context=_ssl_ctx, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                result = data["chart"]["result"][0]
+                timestamps = result.get("timestamp") or []
+                quote = result["indicators"]["quote"][0]
+                opens = quote.get("open") or []
+                highs = quote.get("high") or []
+                lows = quote.get("low") or []
+                closes = quote.get("close") or []
+                volumes = quote.get("volume") or []
+
+                candles = []
+                limit = min(len(timestamps), len(opens), len(highs), len(lows), len(closes))
+                for i in range(limit):
+                    o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+                    if None in (timestamps[i], o, h, l, c):
+                        continue
+                    try:
+                        fo, fh, fl, fc = float(o), float(h), float(l), float(c)
+                    except (TypeError, ValueError):
+                        continue
+                    if not all(math.isfinite(v) for v in (fo, fh, fl, fc)):
+                        continue
+                    vol_raw = volumes[i] if i < len(volumes) else 0
+                    candles.append({
+                        "time": int(timestamps[i]),
+                        "open": round(fo, 2),
+                        "high": round(fh, 2),
+                        "low": round(fl, 2),
+                        "close": round(fc, 2),
+                        "volume": int(vol_raw or 0)
+                    })
+                if candles:
+                    with _cache_lock:
+                        _candles_cache[cache_key] = candles
+                        _candles_cache_time[cache_key] = now
+                        _yahoo_429_until.pop(cache_key, None)
+                    return candles
+        except Exception as e:
+            if "429" in str(e):
                 with _cache_lock:
-                    _candles_cache[cache_key] = candles
-                    _candles_cache_time[cache_key] = now
-                return candles
-    except Exception as e:
-        logger.warning(f"Candles fetch for {ticker} failed: {e}")
+                    _yahoo_429_until[cache_key] = time.monotonic() + 180.0
+            logger.warning(f"Candles fetch for {ticker} failed: {e}")
+
+    if resolved_ticker == "^NSEI" and os.environ.get("IRON_BOT_TEST_MODE") != "1":
+        try:
+            import angel_connector
+            res_map = {"1m": "1", "5m": "5", "15m": "15", "1d": "D"}
+            angel_res = res_map.get(safe_interval.lower())
+            if angel_res:
+                days_num = 5
+                if safe_range.endswith("d") and safe_range[:-1].isdigit():
+                    days_num = max(5, min(30, int(safe_range[:-1])))
+                angel_bars = angel_connector.fetch_historical_candles(resolution=angel_res, days=days_num)
+                if angel_bars:
+                    with _cache_lock:
+                        _candles_cache[cache_key] = angel_bars
+                        _candles_cache_time[cache_key] = now
+                    return list(angel_bars)
+        except Exception as angel_err:
+            logger.debug(f"Angel One dashboard candles fallback skipped: {angel_err}")
+
     with _cache_lock:
         return list(_candles_cache.get(cache_key, []))
 
 def fetch_yahoo_quote(ticker: str) -> Tuple[float, float]:
     """
     Fetches regularMarketPrice and official percent change directly from exchange meta.
-    Returns (price, pct_change). Falls back to (0.0, 0.0) on failure.
+    Returns (price, pct_change). Falls back to cached or (0.0, 0.0) on failure.
     """
+    with _cache_lock:
+        if time.monotonic() < _yahoo_429_until.get(f"q:{ticker}", 0.0):
+            cached = _quote_cache.get(ticker)
+            return (cached[0], cached[1]) if cached else (0.0, 0.0)
     try:
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1d&range=1d"
         req = urllib.request.Request(url, headers=HEADERS)
@@ -193,7 +224,7 @@ def fetch_yahoo_quote(ticker: str) -> Tuple[float, float]:
             data = json.loads(response.read().decode("utf-8"))
             meta = data["chart"]["result"][0]["meta"]
             price = float(meta.get("regularMarketPrice") or 0.0)
-            
+
             # Extract official session percentage change directly from exchange metadata
             chg = meta.get("regularMarketChangePercent")
             if chg is None:
@@ -203,10 +234,20 @@ def fetch_yahoo_quote(ticker: str) -> Tuple[float, float]:
             else:
                 prev = float(meta.get("chartPreviousClose") or price)
                 pct_change = round(((price - prev) / prev) * 100, 2) if prev else 0.0
-                
+
+            with _cache_lock:
+                _quote_cache[ticker] = (price, pct_change, time.monotonic())
+                _yahoo_429_until.pop(f"q:{ticker}", None)
             return price, pct_change
     except Exception as e:
+        if "429" in str(e):
+            with _cache_lock:
+                _yahoo_429_until[f"q:{ticker}"] = time.monotonic() + 180.0
         logger.warning(f"Could not fetch quote for {ticker}: {e}")
+        with _cache_lock:
+            cached = _quote_cache.get(ticker)
+            if cached:
+                return cached[0], cached[1]
         return 0.0, 0.0
 
 def fetch_gift_nifty() -> Tuple[float, float]:
@@ -446,7 +487,7 @@ def send_morning_briefing() -> bool:
         f"💻 *Tech (Nasdaq):* {macro['nasdaq']['price']:,.0f} ({nas_sign}{macro['nasdaq']['change']:.2f}%)\n"
         f"🛢 *Brent Crude:* ${macro['crude']['price']:.2f} ({crude_sign}{macro['crude']['change']:.2f}%)\n"
         f"💵 *USD/INR:* ₹{macro['usdinr']['price']:.2f} ({usdinr_sign}{macro['usdinr']['change']:.2f}%)\n"
-        f"⚡ *India VIX:* {macro['vix']['price']:.2f} ({vix_sign}{macro['vix']['change']:.2f}%) [{macro['vix']['regime']}]\n"
+        f"⚡ *India VIX:* {macro['vix']['price']:.2f} ({vix_sign}{macro['vix']['change']:.2f}%) `[{macro['vix']['regime']}]`\n"
         f"🇮🇳 *Nifty 50 Spot:* {macro['nifty']['price']:,.2f} ({nifty_sign}{macro['nifty']['change']:.2f}%)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🎯 *MACRO BIAS:* {macro['bias']} (Score: `{macro['score']:+d}/100`)\n"

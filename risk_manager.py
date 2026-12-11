@@ -70,13 +70,30 @@ def resolve_entry_premium(signal_data: Dict[str, Any]) -> Dict[str, Any]:
     import option_chain_shield
     max_age = float(getattr(config, "MAX_QUOTE_AGE_SECONDS", 20.0))
     cross_spot = float(spot) if math.isfinite(spot) and spot > 0.0 else None
-    try:
-        quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age, expected_spot=cross_spot)
-    except TypeError:
+    target_delta = signal_data.get("target_delta")
+    if target_delta is not None and hasattr(option_chain_shield, "get_option_quote_by_delta"):
         try:
-            quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age)
+            min_prem = float(signal_data.get("min_option_premium") or getattr(config, "SQUEEZE_MIN_OPTION_PREMIUM", 25.0))
+            max_prem = float(signal_data.get("max_option_premium") or getattr(config, "SQUEEZE_MAX_OPTION_PREMIUM", 800.0))
+            quote = option_chain_shield.get_option_quote_by_delta(
+                spot,
+                is_call,
+                target_delta=float(target_delta),
+                max_age=max_age,
+                expected_spot=cross_spot,
+                min_premium=min_prem,
+                max_premium=max_prem,
+            )
         except TypeError:
-            quote = option_chain_shield.get_real_option_quote(spot, is_call)
+            quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age, expected_spot=cross_spot)
+    else:
+        try:
+            quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age, expected_spot=cross_spot)
+        except TypeError:
+            try:
+                quote = option_chain_shield.get_real_option_quote(spot, is_call, max_age=max_age)
+            except TypeError:
+                quote = option_chain_shield.get_real_option_quote(spot, is_call)
     if not quote:
         raise PremiumUnavailableError("Empty response from option_chain_shield")
 
@@ -199,32 +216,43 @@ def validate_signal_armor(
     # 5. Market Hours Check (Rule 3)
     # Allows bypass if testing flag provided
     is_test = signal_data.get("is_test", False)
+    strategy = str(signal_data.get("strategy") or "UT_BOT").upper()
+    is_squeeze_d1 = (strategy == "15M_BBKC_ADX16")
+
     if not is_test:
-        if current_time < config.MARKET_START_TIME:
-            return False, f"Market hours check: Too early ({current_time.strftime('%H:%M')}). Wait till 09:30 AM!"
-            
-        if current_time > config.MARKET_END_TIME:
-            return False, f"Market hours check: Too late ({current_time.strftime('%H:%M')}). No entry after 14:45 PM!"
+        if is_squeeze_d1:
+            sq_start = getattr(config, "SQUEEZE_ENTRY_START", time(9, 30))
+            sq_end = getattr(config, "SQUEEZE_ENTRY_END", time(14, 15))
+            if current_time < sq_start:
+                return False, f"Market hours check: Too early ({current_time.strftime('%H:%M')}). Wait till 09:30 AM!"
+            if current_time > sq_end:
+                return False, f"Market hours check: Too late ({current_time.strftime('%H:%M')}). No D1 entry after 14:15 PM!"
+        else:
+            if current_time < config.MARKET_START_TIME:
+                return False, f"Market hours check: Too early ({current_time.strftime('%H:%M')}). Wait till 09:30 AM!"
+                
+            if current_time > config.MARKET_END_TIME:
+                return False, f"Market hours check: Too late ({current_time.strftime('%H:%M')}). No entry after 14:45 PM!"
 
-        # 6. European Open Blackout Window (Rule 5: 13:25 to 13:45)
-        if config.EURO_BLACKOUT_START <= current_time <= config.EURO_BLACKOUT_END:
-            return False, "European Market Open Whiplash Window (13:25-13:45). Entry blocked to avoid trap!"
+            # 6. European Open Blackout Window (Rule 5: 13:25 to 13:45)
+            if config.EURO_BLACKOUT_START <= current_time <= config.EURO_BLACKOUT_END:
+                return False, "European Market Open Whiplash Window (13:25-13:45). Entry blocked to avoid trap!"
 
-        # 6B. Volatility-Gated Midday Defense Window (Rule 5B: 11:30 to 13:15 IST)
-        # Protects against low-liquidity theta decay chop without starving trade count.
-        midday_start = getattr(config, "MIDDAY_START_TIME", time(11, 30))
-        midday_end = getattr(config, "MIDDAY_END_TIME", time(13, 15))
-        min_midday_range = getattr(config, "MIDDAY_MIN_CANDLE_RANGE", 18.0)
-        
-        if midday_start <= current_time <= midday_end:
-            c_range = float(signal_data.get("candle_range") or 0.0)
-            if c_range == 0.0 and signal_data.get("candle_high") is not None and signal_data.get("candle_low") is not None:
-                c_range = abs(float(signal_data["candle_high"]) - float(signal_data["candle_low"]))
+            # 6B. Volatility-Gated Midday Defense Window (Rule 5B: 11:30 to 13:15 IST)
+            # Protects against low-liquidity theta decay chop without starving trade count.
+            midday_start = getattr(config, "MIDDAY_START_TIME", time(11, 30))
+            midday_end = getattr(config, "MIDDAY_END_TIME", time(13, 15))
+            min_midday_range = getattr(config, "MIDDAY_MIN_CANDLE_RANGE", 18.0)
             
-            if c_range < min_midday_range:
-                return False, f"MIDDAY_CHOP_DEFENSE: 5m candle range ({c_range:.1f} pts) < {min_midday_range:.1f} pts threshold. Skipping midday low-liquidity trap (11:30-13:15)!"
-            else:
-                logger.info(f"⚡ [MIDDAY MOMENTUM APPROVED] Active candle range ({c_range:.1f} pts >= {min_midday_range:.1f} pts). Allowing rapid midday momentum scalp!")
+            if midday_start <= current_time <= midday_end:
+                c_range = float(signal_data.get("candle_range") or 0.0)
+                if c_range == 0.0 and signal_data.get("candle_high") is not None and signal_data.get("candle_low") is not None:
+                    c_range = abs(float(signal_data["candle_high"]) - float(signal_data["candle_low"]))
+                
+                if c_range < min_midday_range:
+                    return False, f"MIDDAY_CHOP_DEFENSE: 5m candle range ({c_range:.1f} pts) < {min_midday_range:.1f} pts threshold. Skipping midday low-liquidity trap (11:30-13:15)!"
+                else:
+                    logger.info(f"⚡ [MIDDAY MOMENTUM APPROVED] Active candle range ({c_range:.1f} pts >= {min_midday_range:.1f} pts). Allowing rapid midday momentum scalp!")
 
     # 7. Debounce / Duplicate Webhook Check (Rule 6)
     signal_type = signal_data.get("signal", "").upper()
@@ -233,9 +261,9 @@ def validate_signal_armor(
 
     # 8. Exhaustion Giant Candle Filter (Rule 10 — Upgraded for Momentum vs Exhaustion)
     candle_range = float(signal_data.get("candle_range") or 0.0)
-    max_range = getattr(config, "MAX_CANDLE_RANGE_POINTS", 65.0)
+    max_range = 150.0 if is_squeeze_d1 else getattr(config, "MAX_CANDLE_RANGE_POINTS", 65.0)
     
-    if candle_range > max_range:
+    if not is_squeeze_d1 and candle_range > max_range:
         # Absolute ceiling: Black swan mega bar (> 85 pts / ~4x ATR) is always skipped
         if candle_range > 85.0:
             return False, f"Mega-bar volatility spike ({candle_range:.1f} pts > 85 pts max cap). Risk too high!"
@@ -265,6 +293,8 @@ def validate_signal_armor(
         else:
             # High/Close not provided: safely treat oversized candle as exhaustion
             return False, f"Exhaustion candle detected ({candle_range:.1f} pts > {max_range} pts max). Do not buy top!"
+    elif is_squeeze_d1 and candle_range > max_range:
+        return False, f"15m Black-Swan bar volatility spike ({candle_range:.1f} pts > {max_range:.0f} pts cap)."
 
     # 9. Capital & Wallet Margin Protection
     wallet = database.get_wallet_stats()
@@ -281,28 +311,40 @@ def validate_signal_armor(
         out_resolved.update(resolved_prem)
 
     est_premium = float(resolved_prem["ask"]) if resolved_prem.get("source") == "chain" else float(resolved_prem["ltp"])
-    # Margin must reflect the actual lot quantity executed by calculate_trade_parameters()
-    exec_qty = int(getattr(config, "DEFAULT_LOT_SIZE", 65))
-    required_margin = round(est_premium * exec_qty, 2)
+    lot_size = int(getattr(config, "DEFAULT_LOT_SIZE", 65))
+    max_margin_allowed = wallet["current_balance"] * getattr(config, "MAX_MARGIN_PER_TRADE_PCT", 0.50)
     effective_avail = float(wallet["available_margin"]) + released_margin
+
+    if is_squeeze_d1:
+        comp_lots = int(wallet.get("compounded_lots") or 1)
+        if not getattr(config, "SQUEEZE_ENABLE_YEARLY_COMPOUNDING", True):
+            comp_lots = 1
+        max_affordable_lots = int(min(max_margin_allowed, effective_avail) // max(1.0, est_premium * lot_size))
+        chosen_lots = min(comp_lots, max_affordable_lots) if max_affordable_lots >= 1 else comp_lots
+        exec_qty = max(1, chosen_lots) * lot_size
+    else:
+        exec_qty = lot_size
+
+    if out_resolved is not None and isinstance(resolved_prem, dict):
+        resolved_prem["exec_quantity"] = exec_qty
+        out_resolved["exec_quantity"] = exec_qty
+
+    required_margin = round(est_premium * exec_qty, 2)
     if required_margin > effective_avail:
         return False, f"Insufficient Wallet Capital: Required margin ₹{required_margin:,.2f} > Available margin ₹{effective_avail:,.2f} in ₹{wallet_cap:,.0f} Account!"
 
-    max_margin_allowed = wallet["current_balance"] * getattr(config, "MAX_MARGIN_PER_TRADE_PCT", 0.50)
     if required_margin > max_margin_allowed:
         return False, f"Position Sizing Cap: Required margin ₹{required_margin:,.2f} exceeds max 50% wallet allocation (₹{max_margin_allowed:,.2f})!"
 
     # 9B. Option Premium Sweet Spot Bounds (Rule 7)
     ltp_val = float(resolved_prem["ltp"])
-    min_prem = float(getattr(config, "MIN_OPTION_PREMIUM", 50.0))
-    max_prem = float(getattr(config, "MAX_OPTION_PREMIUM", 450.0))
+    min_prem = float(signal_data.get("min_option_premium") or getattr(config, "SQUEEZE_MIN_OPTION_PREMIUM", 25.0)) if is_squeeze_d1 else float(getattr(config, "MIN_OPTION_PREMIUM", 50.0))
+    max_prem = float(signal_data.get("max_option_premium") or getattr(config, "SQUEEZE_MAX_OPTION_PREMIUM", 800.0)) if is_squeeze_d1 else float(getattr(config, "MAX_OPTION_PREMIUM", 450.0))
     if ltp_val < min_prem or ltp_val > max_prem:
         return False, f"Option premium ₹{ltp_val:.2f} out of sweet-spot bounds (₹{min_prem:.0f}–₹{max_prem:.0f}). Entry blocked!"
 
-    # 10. Higher-Timeframe Trend Shield (Rule 16: Never fade extreme trend days)
-    # If Nifty has gained >= 0.30% or +60 pts from Open, block counter-trend PE scalp trades.
-    # Conversely, if Nifty is down <= -0.30% or -60 pts from Open, block counter-trend CE scalp trades.
-    if not is_test:
+    # 10. Higher-Timeframe Trend Shield (Rule 16: Never fade extreme trend days — UT Bot 5m scalp only)
+    if not is_test and not is_squeeze_d1:
         is_pe = _is_put_signal(signal_type)
         is_ce = not is_pe
         
@@ -492,6 +534,50 @@ def calculate_trade_parameters(
             spot_atr = default_atr
     except (TypeError, ValueError):
         spot_atr = default_atr
+
+    strategy = str(signal_data.get("strategy") or "UT_BOT").upper()
+    is_squeeze_d1 = (strategy == "15M_BBKC_ADX16")
+
+    if is_squeeze_d1:
+        sl_min = float(getattr(config, "SQUEEZE_SL_MIN_POINTS", 12.0))
+        sl_max = float(getattr(config, "SQUEEZE_SL_MAX_POINTS", 35.0))
+        sl_mult = float(getattr(config, "SQUEEZE_SL_ATR_MULT", 0.70))
+        sl_points = round(max(sl_min, min(sl_max, sl_mult * spot_atr)), 2)
+        stage2_r = float(getattr(config, "SQUEEZE_RATCHET_STAGE2_R", 2.2))
+        target_points = round(stage2_r * sl_points, 2)
+        lot_size = int(getattr(config, "DEFAULT_LOT_SIZE", 65))
+
+        exec_qty = int(prem.get("exec_quantity") or 0)
+        if exec_qty <= 0:
+            wallet = database.get_wallet_stats()
+            comp_lots = int(wallet.get("compounded_lots") or 1)
+            if not getattr(config, "SQUEEZE_ENABLE_YEARLY_COMPOUNDING", True):
+                comp_lots = 1
+            max_cap = float(wallet.get("current_balance") or 100000.0) * float(getattr(config, "MAX_MARGIN_PER_TRADE_PCT", 0.50))
+            max_lots = int(min(max_cap, float(wallet.get("available_margin") or max_cap)) // max(1.0, ask_fill * lot_size))
+            chosen_lots = min(comp_lots, max_lots) if max_lots >= 1 else 1
+            exec_qty = chosen_lots * lot_size
+        chosen_lots = max(1, exec_qty // max(1, lot_size))
+
+        sl_price = max(1.0, round(ask_fill - sl_points, 2))
+        target_price = round(ask_fill + target_points, 2)
+        return {
+            "signal_type": signal_type,
+            "symbol": symbol,
+            "spot_price": spot,
+            "entry_price": ask_fill,
+            "ltp_reference": entry_premium,
+            "sl_price": sl_price,
+            "target_price": target_price,
+            "quantity": exec_qty,
+            "vix_regime": f"D1 15M Squeeze (ADX {float(signal_data.get('adx') or 0.0):.1f}, {chosen_lots} Lot / {exec_qty} Qty)",
+            "is_runner": True,
+            "runner_reason": f"15M BB-KC Squeeze Release (ADX < 16, {abs(delta):.2f}Δ, BB-Mid Spot SL {signal_data.get('bb_mid')})",
+            "delta": delta,
+            "strategy": "15M_BBKC_ADX16",
+            "bb_mid_sl": signal_data.get("bb_mid"),
+        }
+
     sl_points, target_points, vix_regime = calculate_dynamic_greek_brackets(
         entry_premium=ask_fill,
         delta=delta,

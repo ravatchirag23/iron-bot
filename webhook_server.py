@@ -134,10 +134,19 @@ def get_health() -> Dict[str, Any]:
     except Exception:
         pass
 
+    active_straddle = False
+    try:
+        active_straddle = database.get_active_straddle() is not None
+    except Exception:
+        active_straddle = False
+
     return {
         "status": "OK" if db_ok else "DEGRADED",
         "db_ok": db_ok,
         "active_trades": active_count,
+        "active_straddle": active_straddle,
+        "strategy_mode": getattr(config, "get_active_strategy_mode", lambda: "15M_BBKC_ADX16")(),
+        "straddle_enabled": getattr(config, "get_enable_0dte_straddle", lambda: True)(),
         "monitor_alive": monitor_alive,
         "monitor_beat_age_s": beat_age,
         "feed_ok": feed_ok,
@@ -145,6 +154,7 @@ def get_health() -> Dict[str, Any]:
         "feed_source": cached_snap.get("source") if isinstance(cached_snap, dict) else None,
         "scanner_source": scanner_source,
         "fyers_configured": fyers_connector.is_configured(),
+        "angel_configured": angel_connector.is_configured(),
         "market_recorder": {
             "candles_1m": rec_stats.get("candles_1m", 0),
             "candles_5m": rec_stats.get("candles_5m", 0),
@@ -257,7 +267,10 @@ def monitor_tick(active: Optional[Dict[str, Any]] = None, now_ist: Optional[date
     else:
         _glitch_state["count"] = 0
 
-    res = paper_engine.engine.update_tick(live_ltp, now_ist=now_ist)
+    try:
+        res = paper_engine.engine.update_tick(live_ltp, now_ist=now_ist, current_spot=live_spot)
+    except TypeError:
+        res = paper_engine.engine.update_tick(live_ltp, now_ist=now_ist)
     if res and res.get("status") == "CLOSED":
         logger.info(f"Position #{trade_id} closed automatically: {res.get('reason')} at ₹{live_ltp}")
     return res
@@ -465,6 +478,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
             if not self._guard(body_payload=payload):
                 return
             self.handle_reset_wallet()
+        elif path == "/reset_straddle_wallet":
+            if not self._guard(body_payload=payload):
+                return
+            self.handle_reset_straddle_wallet()
         elif path in ("/test_telegram", "/api/test_telegram"):
             if not self._guard(body_payload=payload):
                 return
@@ -627,6 +644,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
         active_pre = database.get_active_trade()
         is_opposite_pre = False
         if active_pre:
+            if str(active_pre.get("strategy") or "").upper() == "15M_BBKC_ADX16":
+                reason = f"Already holding D1 trade #{active_pre['id']} on {active_pre['symbol']}. Reversal disabled during D1 BB_MID/Ratchet lifecycle (use EXIT to square off)."
+                logger.warning(f"Trade Blocked by Armor: {reason}")
+                telegram_notifier.notify_rejection(reason, signal_data)
+                self._send_json(400, {"status": "REJECTED", "reason": reason})
+                return
             active_is_ce = not risk_manager._is_put_signal(active_pre["symbol"])
             incoming_is_pe = risk_manager._is_put_signal(signal_type)
             is_opposite_pre = (active_is_ce and incoming_is_pe) or (not active_is_ce and not incoming_is_pe)
@@ -702,10 +725,16 @@ class WebhookHandler(BaseHTTPRequestHandler):
         with paper_engine.engine.lock:
             active = database.get_active_trade()
             if active:
+                if str(active.get("strategy") or "").upper() == "15M_BBKC_ADX16":
+                    self._send_json(409, {"status": "REJECTED", "reason": "Concurrent active D1 trade blocked"})
+                    return
                 active_is_ce = not risk_manager._is_put_signal(active["symbol"])
                 incoming_is_pe = risk_manager._is_put_signal(signal_type)
                 is_opposite = (active_is_ce and incoming_is_pe) or (not active_is_ce and not incoming_is_pe)
                 if is_opposite:
+                    if rev_exit_price is None:
+                        self._send_json(409, {"status": "REJECTED", "reason": "Concurrent active trade appeared without resolved exit quote"})
+                        return
                     logger.info(
                         f"Opposite signal {signal_type} validated while holding #{active['id']} {active['symbol']}. Closing old position for reversal!"
                     )
@@ -795,6 +824,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self._send_json(200, {
             "status": "WALLET_RESET_SUCCESSFUL",
             "message": f"30-Day Campaign initialized with strict ₹{config.INITIAL_WALLET_CAPITAL:,.2f} INR wallet cap starting {today_str}!"
+        })
+
+    def handle_reset_straddle_wallet(self):
+        """Resets Option B (0-DTE Short Straddle) separate ₹2L virtual ledger cleanly."""
+        import straddle_engine
+        with straddle_engine.straddle_engine.lock:
+            cap = float(getattr(config, "STRADDLE_INITIAL_CAPITAL", 200000.0))
+            database.reset_straddle_wallet(initial_capital=cap)
+            straddle_engine.straddle_engine.last_marks = {}
+        self._send_json(200, {
+            "status": "STRADDLE_WALLET_RESET_SUCCESSFUL",
+            "message": f"Option B 0-DTE Straddle wallet reset to ₹{cap:,.2f} INR!"
         })
 
     def handle_status(self):
@@ -977,6 +1018,15 @@ def start_position_monitor_thread():
                     last_eod_prune_date = today_str
 
                 monitor_tick(now_ist=now_ist)
+                try:
+                    import straddle_engine
+                    import native_scanner
+                    ls_val = float(getattr(native_scanner.scanner, "last_spot", 0.0) or 0.0)
+                    ls_ts = float(getattr(native_scanner.scanner, "last_spot_ts", 0.0) or 0.0)
+                    sc_spot = ls_val if (ls_val > 0.0 and (time.time() - ls_ts) < 90.0) else None
+                    straddle_engine.straddle_engine.monitor_straddle_tick(now_ist=now_ist, scanner_spot=sc_spot)
+                except Exception as strad_err:
+                    logger.warning(f"Option B Straddle monitor tick exception (recovered safely): {strad_err}")
             except Exception as e:
                 logger.warning(f"Background Daemon loop exception (recovered safely): {e}")
             finally:

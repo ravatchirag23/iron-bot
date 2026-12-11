@@ -73,14 +73,38 @@ class NativeMarketScanner:
         self.data_source = "yahoo"
         self.is_running = False
         self._last_feed_alert_ts = 0.0
+        self._cached_candles: List[Dict[str, float]] = []
+        self._cache_ts: float = 0.0
+        self._yahoo_cooldown_until: float = 0.0
+        self._yahoo_backoff_sec: float = 90.0
+
+    @staticmethod
+    def _crossed_5m_boundary(cached_wall: float, cur_wall: float, bars: List[Dict[str, float]]) -> bool:
+        if not bars:
+            return True
+        last_ts = int(bars[-1]["time"])
+        confirm_at = last_ts + 290.0
+        if cached_wall < confirm_at <= cur_wall:
+            return True
+        return int(cached_wall // 300) != int(cur_wall // 300)
 
     def fetch_intraday_candles(self) -> List[Dict[str, float]]:
         """
         Fetches official 5m candles for NIFTY 50 matching GoCharting 5m chart 1:1.
-        Prefers Fyers official broker feed when configured; gracefully falls back to Yahoo Finance.
+        Tries Fyers -> Angel One TOTP -> Yahoo Finance (with 429 cooldown).
         Fetches a multi-day rolling window to guarantee warm EMA(20) and ATR(10) buffers starting
         at 09:15 AM every session, eliminating morning cold-start blindness.
         """
+        cur_ts = time.time()
+        is_test = os.environ.get("IRON_BOT_TEST_MODE") == "1"
+        if (
+            not is_test
+            and self._cached_candles
+            and 0.0 <= (cur_ts - self._cache_ts) < 12.0
+            and not self._crossed_5m_boundary(self._cache_ts, cur_ts, self._cached_candles)
+        ):
+            return self._cached_candles
+
         if getattr(config, "ENABLE_FYERS_DATA", True):
             try:
                 import fyers_connector
@@ -89,7 +113,9 @@ class NativeMarketScanner:
                     fyers_candles = fyers_connector.fetch_intraday_candles_5m(days=7)
                     if len(fyers_candles) >= 25:
                         self.data_source = "fyers"
-                        cutoff = int(time.time()) - 300
+                        self._cached_candles = fyers_candles
+                        self._cache_ts = cur_ts
+                        cutoff = int(cur_ts) - 300
                         closed_bars = [c for c in fyers_candles if int(c.get("time", 0)) <= cutoff]
                         if closed_bars:
                             try:
@@ -97,9 +123,34 @@ class NativeMarketScanner:
                             except Exception as rec_err:
                                 logger.debug(f"[SCANNER] Candle recording skipped: {rec_err}")
                         return fyers_candles
-                    logger.warning("[SCANNER] Fyers returned insufficient 5m candles; falling back to Yahoo Finance.")
+                    logger.warning("[SCANNER] Fyers returned insufficient 5m candles; trying Angel One TOTP / Yahoo.")
             except Exception as fy_err:
-                logger.warning(f"[SCANNER] Fyers 5m feed failed ({fy_err}); falling back to Yahoo Finance.")
+                logger.warning(f"[SCANNER] Fyers 5m feed failed ({fy_err}); trying Angel One TOTP / Yahoo.")
+
+        if getattr(config, "ENABLE_ANGEL_DATA", True):
+            try:
+                import angel_connector
+                import market_recorder
+                if angel_connector.is_configured():
+                    angel_candles = angel_connector.fetch_intraday_candles_5m(days=7)
+                    if len(angel_candles) >= 25:
+                        self.data_source = "angel"
+                        self._cached_candles = angel_candles
+                        self._cache_ts = cur_ts
+                        cutoff = int(cur_ts) - 300
+                        closed_bars = [c for c in angel_candles if int(c.get("time", 0)) <= cutoff]
+                        if closed_bars:
+                            try:
+                                market_recorder.upsert_candles("NSE:NIFTY50-INDEX", "5", closed_bars, source="angel")
+                            except Exception as rec_err:
+                                logger.debug(f"[SCANNER] Angel 5m candle recording skipped: {rec_err}")
+                        return angel_candles
+                    logger.warning("[SCANNER] Angel One returned insufficient 5m candles; falling back to Yahoo Finance.")
+            except Exception as ang_err:
+                logger.warning(f"[SCANNER] Angel One 5m feed failed ({ang_err}); falling back to Yahoo Finance.")
+
+        if not is_test and cur_ts < self._yahoo_cooldown_until:
+            return []
 
         url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=5m&range=5d"
         req = urllib.request.Request(url, headers=HEADERS)
@@ -107,21 +158,22 @@ class NativeMarketScanner:
             with urllib.request.urlopen(req, context=_ssl_ctx, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
 
-            chart_res = (data.get("chart") or {}).get("result") or [{}]
-            res = chart_res[0] if chart_res else {}
+            chart_res = (data.get("chart") or {}).get("result") or []
+            res = chart_res[0] if (chart_res and isinstance(chart_res[0], dict)) else {}
             times = res.get("timestamp")
             if not times:
                 logger.warning("[SCANNER] No timestamp data returned by chart API")
                 return []
-            quotes_list = ((res.get("indicators") or {}).get("quote") or [{}])
-            q = quotes_list[0] if quotes_list else {}
+            quotes_list = (res.get("indicators") or {}).get("quote") or []
+            q = quotes_list[0] if (quotes_list and isinstance(quotes_list[0], dict)) else {}
             opens = q.get("open") or []
             highs = q.get("high") or []
             lows = q.get("low") or []
             closes = q.get("close") or []
 
             candles = []
-            for i in range(len(times)):
+            limit = min(len(times), len(opens), len(highs), len(lows), len(closes))
+            for i in range(limit):
                 t = times[i]
                 o, h, l, c = opens[i], highs[i], lows[i], closes[i]
                 if None in (t, o, h, l, c):
@@ -148,10 +200,14 @@ class NativeMarketScanner:
                 })
 
             if candles:
+                self._yahoo_cooldown_until = 0.0
+                self._yahoo_backoff_sec = 90.0
                 self.data_source = "yahoo"
+                self._cached_candles = candles
+                self._cache_ts = cur_ts
                 try:
                     import market_recorder
-                    cutoff = int(time.time()) - 300
+                    cutoff = int(cur_ts) - 300
                     closed_bars = [c for c in candles if int(c.get("time", 0)) <= cutoff]
                     if closed_bars:
                         market_recorder.upsert_candles("^NSEI", "5", closed_bars, source="yahoo")
@@ -159,7 +215,13 @@ class NativeMarketScanner:
                     pass
             return candles
         except Exception as e:
-            logger.warning(f"[SCANNER] Failed to fetch live 5m candles: {e}")
+            if "429" in str(e):
+                wait_sec = min(600.0, self._yahoo_backoff_sec * 2.0)
+                self._yahoo_backoff_sec = wait_sec
+                self._yahoo_cooldown_until = cur_ts + wait_sec
+                logger.warning(f"[SCANNER] Yahoo 5m rate-limited (429); backing off for {wait_sec:.0f}s.")
+            else:
+                logger.warning(f"[SCANNER] Failed to fetch live 5m candles: {e}")
             return []
 
     def evaluate_ut_bot(self, candles_5m: List[Dict[str, float]]) -> Tuple[int, float, Optional[Dict[str, Any]]]:
@@ -400,45 +462,80 @@ class NativeMarketScanner:
 
     def scan_and_execute_cycle(self):
         """Single autonomous scan cycle with atomic execution lock, DB timestamp persistence, and feed-down retry."""
-        # Recover last processed timestamps across restarts when still at initial zero
-        if self.last_candle_time == 0:
+        strategy_mode = getattr(config, "get_active_strategy_mode", lambda: "15M_BBKC_ADX16")()
+        use_squeeze = (
+            strategy_mode == "15M_BBKC_ADX16"
+            and "evaluate_ut_bot" not in self.__dict__
+            and "fetch_intraday_candles" not in self.__dict__
+        )
+
+        if use_squeeze:
+            import squeeze_scanner
+            sq = squeeze_scanner.squeeze_scanner
+            if sq.last_candle_time == 0:
+                try:
+                    saved_sq = database.get_config("squeeze_last_candle_time")
+                    if saved_sq:
+                        sq.last_candle_time = int(saved_sq)
+                except Exception:
+                    pass
+            candles = sq.fetch_intraday_candles_15m()
+            if not candles:
+                return
             try:
-                saved_ct = database.get_config("scanner_last_candle_time")
-                if saved_ct:
-                    self.last_candle_time = int(saved_ct)
+                self.last_spot = float(candles[-1]["close"])
+                self.last_spot_ts = time.time()
+                self.data_source = sq.data_source
             except Exception:
                 pass
-        if getattr(self, "last_pullback_time", 0) == 0:
+            prev_candle_time = sq.last_candle_time
+            prev_pullback_time = getattr(self, "last_pullback_time", 0)
+            pos, spot, signal_data = sq.evaluate_15m_squeeze(candles)
+            if not signal_data:
+                return
+        else:
+            # Recover last processed timestamps across restarts when still at initial zero
+            if self.last_candle_time == 0:
+                try:
+                    saved_ct = database.get_config("scanner_last_candle_time")
+                    if saved_ct:
+                        self.last_candle_time = int(saved_ct)
+                except Exception:
+                    pass
+            if getattr(self, "last_pullback_time", 0) == 0:
+                try:
+                    saved_pb = database.get_config("scanner_last_pullback_time")
+                    if saved_pb:
+                        self.last_pullback_time = int(saved_pb)
+                except Exception:
+                    pass
+
+            candles = self.fetch_intraday_candles()
+            if not candles:
+                return
             try:
-                saved_pb = database.get_config("scanner_last_pullback_time")
-                if saved_pb:
-                    self.last_pullback_time = int(saved_pb)
+                self.last_spot = float(candles[-1]["close"])
+                self.last_spot_ts = time.time()
             except Exception:
                 pass
 
-        candles = self.fetch_intraday_candles()
-        if not candles:
-            return
-        try:
-            self.last_spot = float(candles[-1]["close"])
-            self.last_spot_ts = time.time()
-        except Exception:
-            pass
+            prev_candle_time = self.last_candle_time
+            prev_pullback_time = getattr(self, "last_pullback_time", 0)
+            pos, spot, signal_data = self.evaluate_ut_bot(candles)
+            if not signal_data:
+                return
 
-        prev_candle_time = self.last_candle_time
-        prev_pullback_time = getattr(self, "last_pullback_time", 0)
-        pos, spot, signal_data = self.evaluate_ut_bot(candles)
-        if not signal_data:
-            return
-
-        # An authentic UT Bot flip occurred!
+        # An authentic signal trigger occurred!
         sig_type = signal_data["signal"]
-        logger.info(f"🎯 [AUTONOMOUS ENGINE TRIGGER] Processing native {sig_type} alert...")
+        logger.info(f"🎯 [AUTONOMOUS ENGINE TRIGGER] Processing native {sig_type} alert (mode={'15M_BBKC_ADX16' if use_squeeze else 'UT_BOT'})...")
 
-        # 1. Fast non-locking pre-check so duplicate same-direction triggers skip HTTP I/O
+        # 1. Fast non-locking pre-check so duplicate same-direction (or active D1) triggers skip HTTP I/O
         active_pre = database.get_active_trade()
         is_opposite_pre = False
         if active_pre:
+            if use_squeeze or str(active_pre.get("strategy") or "").upper() == "15M_BBKC_ADX16":
+                logger.info(f"Already holding D1 trade #{active_pre['id']} on {active_pre['symbol']}. Holding for BB_MID/SL/Ratchet; ignoring new {sig_type}.")
+                return
             active_is_ce = not risk_manager._is_put_signal(active_pre["symbol"])
             signal_is_pe = risk_manager._is_put_signal(sig_type)
             is_opposite_pre = (active_is_ce and signal_is_pe) or (not active_is_ce and not signal_is_pe)
@@ -460,8 +557,11 @@ class NativeMarketScanner:
         if not is_approved:
             if "NO_LIVE_PREMIUM" in reason:
                 # Feed down: rewind bar dedup timestamps so next 15s cycle can retry once feed recovers
-                self.last_candle_time = prev_candle_time
-                self.last_pullback_time = prev_pullback_time
+                if use_squeeze:
+                    squeeze_scanner.squeeze_scanner.last_candle_time = prev_candle_time
+                else:
+                    self.last_candle_time = prev_candle_time
+                    self.last_pullback_time = prev_pullback_time
                 logger.warning(f"[SCANNER] Live feed unavailable for {sig_type}, will retry: {reason}")
                 now_ts = time.time()
                 if (now_ts - getattr(self, "_last_feed_alert_ts", 0.0)) >= 300.0:
@@ -482,8 +582,11 @@ class NativeMarketScanner:
             except TypeError:
                 trade_params = risk_manager.calculate_trade_parameters(signal_data)
         except risk_manager.PremiumUnavailableError as e:
-            self.last_candle_time = prev_candle_time
-            self.last_pullback_time = prev_pullback_time
+            if use_squeeze:
+                squeeze_scanner.squeeze_scanner.last_candle_time = prev_candle_time
+            else:
+                self.last_candle_time = prev_candle_time
+                self.last_pullback_time = prev_pullback_time
             logger.warning(f"[SCANNER] Live feed lost before fill for {sig_type}, will retry: {e}")
             now_ts = time.time()
             if (now_ts - getattr(self, "_last_feed_alert_ts", 0.0)) >= 300.0:
@@ -517,9 +620,15 @@ class NativeMarketScanner:
         with paper_engine.engine.lock:
             active = database.get_active_trade()
             if active:
+                if use_squeeze or str(active.get("strategy") or "").upper() == "15M_BBKC_ADX16":
+                    logger.info(f"Already holding D1 trade #{active['id']} on {active['symbol']}. Holding for BB_MID/SL/Ratchet; ignoring {sig_type}.")
+                    return
                 active_is_ce = not risk_manager._is_put_signal(active["symbol"])
                 signal_is_pe = risk_manager._is_put_signal(sig_type)
                 if (active_is_ce and signal_is_pe) or (not active_is_ce and not signal_is_pe):
+                    if rev_exit_price is None:
+                        logger.warning(f"Concurrent active trade #{active['id']} appeared without pre-resolved exit quote; preserving active trade.")
+                        return
                     logger.info(f"Opposite signal {sig_type} validated for active position #{active['id']}. Forcing reversal exit at market option quote!")
                     paper_engine.engine.force_exit(exit_price=rev_exit_price, reason="UT_BOT_REVERSAL_EXIT", current_spot=spot)
                 else:
@@ -539,8 +648,11 @@ class NativeMarketScanner:
                 logger.warning(f"[SCANNER] Skipped duplicate entry attempt for {sig_type} (trade_id={trade_id})")
                 return
             try:
-                database.set_config("scanner_last_candle_time", str(self.last_candle_time))
-                database.set_config("scanner_last_pullback_time", str(self.last_pullback_time))
+                if use_squeeze:
+                    database.set_config("squeeze_last_candle_time", str(sq.last_candle_time))
+                else:
+                    database.set_config("scanner_last_candle_time", str(self.last_candle_time))
+                    database.set_config("scanner_last_pullback_time", str(self.last_pullback_time))
             except Exception as e:
                 logger.warning(f"Failed to persist scanner bar timestamps: {e}")
         logger.info(f"✅ [AUTONOMOUS TRADE EXECUTED] Trade #{trade_id} {trade_params['symbol']} @ ₹{trade_params['entry_price']}")

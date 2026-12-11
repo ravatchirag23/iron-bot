@@ -117,6 +117,8 @@ def get_live_dashboard_state() -> Dict[str, Any]:
             "rr_progress": rr_progress,
             "timestamp": active_trade["timestamp"],
             "is_runner": bool(active_trade.get("is_runner", 0)),
+            "strategy": active_trade.get("strategy", "UT_BOT"),
+            "bb_mid_sl": active_trade.get("bb_mid_sl"),
             "milestone": getattr(paper_engine.engine, "milestone_reached", 0)
         }
 
@@ -234,9 +236,33 @@ def get_live_dashboard_state() -> Dict[str, Any]:
             "desc": "High Liquidity Trend Window: Full Hit & Run + Runner Active"
         }
 
+    sq_status = {}
+    try:
+        import squeeze_scanner
+        sq_status = dict(getattr(squeeze_scanner.squeeze_scanner, "last_snapshot", {}) or {})
+    except Exception:
+        sq_status = {}
+
+    straddle_sleeve = {}
+    try:
+        import straddle_engine
+        straddle_sleeve = {
+            "enabled": bool(getattr(config, "get_enable_0dte_straddle", lambda: True)()),
+            "wallet": database.get_straddle_wallet_stats(),
+            "today": database.get_straddle_today_stats(),
+            "active": database.get_active_straddle(),
+            "marks": dict(getattr(straddle_engine.straddle_engine, "last_marks", {}) or {}),
+            "recent": database.get_all_straddles(20),
+        }
+    except Exception:
+        straddle_sleeve = {"enabled": False, "wallet": {}, "today": {}, "active": None, "marks": {}, "recent": []}
+
     return {
         "timestamp": time_str,
         "date": date_str,
+        "strategy_mode": getattr(config, "get_active_strategy_mode", lambda: "15M_BBKC_ADX16")(),
+        "squeeze_status": sq_status,
+        "straddle_sleeve": straddle_sleeve,
         "is_market_hours": is_market_hours,
         "system_state": sys_state,
         "system_state_desc": sys_state_desc,
@@ -1108,7 +1134,7 @@ def render_dashboard_html() -> str:
                 <div class="card-box-title">
                     <span>📈 NIFTY 50 LIVE CANDLESTICK RADAR</span>
                     <span class="live-dot" style="width: 6px; height: 6px;" title="Real-time 5m Tape"></span>
-                    <span class="pill pill-green" style="font-size: 10px; padding: 2px 8px;">UT BOT 5M + 20 EMA</span>
+                    <span class="pill pill-green" id="strategy-mode-pill" style="font-size: 10px; padding: 2px 8px;">15M BB-KC + ADX&lt;16 • 0-DTE STRADDLE</span>
                     <span id="chart-legend-ohlc" class="mono" style="font-size: 11px; color: var(--cyan); margin-left: 10px;"></span>
                 </div>
                 <div class="chart-btn-group">
@@ -1204,6 +1230,38 @@ def render_dashboard_html() -> str:
                         <div>
                             <span style="color: var(--text-muted);">🔒 Per-Trade Cap:</span>
                             <span class="mono" id="campaign-cap-desc" style="color: var(--yellow); font-weight: 700; margin-left: 4px;">50% Margin (₹50,000)</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- DUAL-SLEEVE ENGINE STATUS (Option A D1 Buying 1L + Option B A3 0-DTE Straddle 2L) -->
+                <div class="card-box" id="dual-sleeve-panel" style="border: 1px solid rgba(168, 85, 247, 0.35);">
+                    <div class="card-box-header">
+                        <div class="card-box-title">
+                            <span>⚖️ DUAL-SLEEVE PAPER PORTFOLIOS (ISOLATED WALLETS & YEARLY COMPOUNDING)</span>
+                        </div>
+                        <span class="pill pill-purple mono" id="compounding-tier-badge">YEARLY STEP-UP ON</span>
+                    </div>
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 8px;">
+                        <div style="padding: 12px; border-radius: 10px; background: rgba(0, 240, 255, 0.05); border: 1px solid rgba(0, 240, 255, 0.25);">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                <b style="color: var(--cyan); font-size: 12px;">OPTION A (D1): 15M SQUEEZE BUYING</b>
+                                <span class="pill pill-blue mono" id="opt-a-lots-pill" style="font-size: 10px; padding: 2px 6px;">2 LOTS (₹50k/lot)</span>
+                            </div>
+                            <div class="mono" style="font-size: 16px; font-weight: 700;" id="opt-a-equity-val">₹1,00,000.00</div>
+                            <div style="font-size: 11px; color: var(--text-secondary); margin-top: 4px;" id="opt-a-squeeze-meta">ADX(14): -- | Squeeze: SCANNING | ITM 0.70Δ</div>
+                        </div>
+                        <div style="padding: 12px; border-radius: 10px; background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(16, 185, 129, 0.28);">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                <b style="color: var(--green); font-size: 12px;">OPTION B (A3): 0-DTE STRADDLE 09:25</b>
+                                <span class="pill pill-green mono" id="opt-b-lots-pill" style="font-size: 10px; padding: 2px 6px;">1 LOT (₹2L/lot)</span>
+                            </div>
+                            <div class="mono" style="font-size: 16px; font-weight: 700;" id="opt-b-equity-val">₹2,00,000.00</div>
+                            <div style="font-size: 11px; color: var(--text-secondary); margin-top: 4px;" id="opt-b-status-meta">ROI: +0.00% | WR: 0.0% | PF: 1.00 | Waiting 0-DTE 09:25 IST</div>
+                            <div id="opt-b-active-legs" style="margin-top: 8px; font-size: 11px;"></div>
+                            <div style="margin-top: 8px; display: flex; justify-content: flex-end;">
+                                <button class="sandbox-btn btn-reset" style="font-size: 10px; padding: 4px 8px;" onclick="triggerResetStraddleWallet()">🔄 Reset ₹2L Straddle Ledger</button>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -1450,6 +1508,38 @@ def render_dashboard_html() -> str:
                     </thead>
                     <tbody id="trades-table-body">
                         <!-- Populated dynamically via JS -->
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="card-box" style="margin-top: 18px; border-color: rgba(16, 185, 129, 0.3);">
+            <div class="card-box-header">
+                <div class="card-box-title">
+                    <span>⚡ OPTION B (A3): 0-DTE SHORT STRADDLE LEDGER (SEPARATE ₹2 LAKH ACCOUNT)</span>
+                </div>
+                <div style="display: flex; gap: 8px;">
+                    <span class="pill pill-green mono" id="straddle-ledger-wr-badge">WR: 0.0% | PF: 1.00</span>
+                    <span class="pill pill-blue mono" id="straddle-ledger-cash-badge">Cash: ₹0.00</span>
+                </div>
+            </div>
+            <div style="overflow-x: auto;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>#ID</th>
+                            <th>Expiry</th>
+                            <th>Spot / Lots</th>
+                            <th>CE Short / SL</th>
+                            <th>CE Exit / P&L</th>
+                            <th>PE Short / SL</th>
+                            <th>PE Exit / P&L</th>
+                            <th>Total Net Cash</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="straddle-trades-table-body">
+                        <tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 20px;">No 0-DTE straddles executed yet.</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -1887,6 +1977,18 @@ def render_dashboard_html() -> str:
             }
         }
 
+        async function triggerResetStraddleWallet() {
+            if (!confirm('Reset Option B (0-DTE Straddle ₹2,00,000 Virtual Ledger) for today?')) return;
+            try {
+                const res = await postProtected('/reset_straddle_wallet');
+                const data = await res.json();
+                alert('⚡ ' + (data.message || 'Option B Straddle wallet reset!'));
+                await syncLiveState();
+            } catch (e) {
+                alert('Straddle reset error: ' + e);
+            }
+        }
+
         function escapeHtml(val) {
             if (val === null || val === undefined) return '';
             return String(val)
@@ -2175,7 +2277,7 @@ def render_dashboard_html() -> str:
                                 <div class="active-trade-header">
                                     <div>
                                         <span class="pill ${at.is_call ? 'pill-green' : 'pill-red'}" style="margin-bottom: 6px; display: inline-flex;">
-                                            ${escapeHtml(at.side)} • 1 LOT (${Number(at.quantity) || 0} QTY)
+                                            ${escapeHtml(at.side)} • ${Math.max(1, Math.round((Number(at.quantity) || 65) / 65))} LOT${Math.max(1, Math.round((Number(at.quantity) || 65) / 65)) !== 1 ? 'S' : ''} (${Number(at.quantity) || 0} QTY)
                                         </span>
                                         <div class="strike-title">${escapeHtml(at.symbol)}</div>
                                     </div>
@@ -2380,7 +2482,8 @@ def render_dashboard_html() -> str:
                         const pnlColor = pts >= 0 ? 'var(--green)' : 'var(--red)';
                         const ptsStr = (pts >= 0 ? '+' : '') + pts.toFixed(1) + ' pts';
                         const cashStr = (cash >= 0 ? '+₹' : '-₹') + Math.abs(cash).toFixed(2);
-                        const isCall = String(t.symbol || '').includes('CE');
+                        const symBase = String(t.symbol || '').split('(')[0].toUpperCase();
+                        const isCall = t.signal_type ? !/PE|PUT/i.test(t.signal_type) : /(\\d+|\\b)(CE|CALL)\\b/.test(symBase);
 
                         return `
                             <tr>
@@ -2406,6 +2509,81 @@ def render_dashboard_html() -> str:
                 // Update ledger summary badges
                 document.getElementById('ledger-pts-badge').innerText = 'Net: ' + (data.ledger_summary.total_points >= 0 ? '+' : '') + data.ledger_summary.total_points + ' pts';
                 document.getElementById('ledger-cash-badge').innerText = 'Cash: ' + (data.ledger_summary.total_cash >= 0 ? '+₹' : '-₹') + Math.abs(data.ledger_summary.total_cash).toFixed(2);
+
+                // 12B. Dual-Sleeve Widgets (Option A D1 + Option B 0-DTE Straddle)
+                const modePill = document.getElementById('strategy-mode-pill');
+                if (modePill && data.strategy_mode) {
+                    modePill.innerText = data.strategy_mode === '15M_BBKC_ADX16' ? '15M BB-KC + ADX<16 • 0-DTE STRADDLE' : 'UT BOT 5M + 20 EMA';
+                }
+                if (data.wallet) {
+                    const optALots = document.getElementById('opt-a-lots-pill');
+                    if (optALots) optALots.innerText = `${Number(data.wallet.compounded_lots ?? 1)} LOTS (₹50k/lot)`;
+                    const optAEq = document.getElementById('opt-a-equity-val');
+                    if (optAEq) optAEq.innerText = '₹' + Number(data.wallet.current_balance ?? 100000).toLocaleString('en-IN', {minimumFractionDigits: 2});
+                }
+                const optAMeta = document.getElementById('opt-a-squeeze-meta');
+                if (optAMeta) {
+                    const sq = data.squeeze_status || {};
+                    const adxTxt = sq.adx14 !== undefined ? Number(sq.adx14).toFixed(1) : '--';
+                    const bbTxt = sq.bb_mid !== undefined ? Number(sq.bb_mid).toFixed(1) : '--';
+                    optAMeta.innerText = `ADX(14): ${adxTxt} | State: ${sq.status || 'SCANNING'} | BB Mid: ${bbTxt} | ITM 0.70Δ`;
+                }
+                if (data.straddle_sleeve && data.straddle_sleeve.wallet) {
+                    const st = data.straddle_sleeve;
+                    const sw = st.wallet;
+                    const optBLots = document.getElementById('opt-b-lots-pill');
+                    if (optBLots) optBLots.innerText = `${Number(sw.compounded_lots ?? 1)} LOT (₹2L/lot)`;
+                    const optBEq = document.getElementById('opt-b-equity-val');
+                    if (optBEq) optBEq.innerText = '₹' + Number(sw.current_balance ?? 200000).toLocaleString('en-IN', {minimumFractionDigits: 2});
+                    const optBMeta = document.getElementById('opt-b-status-meta');
+                    if (optBMeta) {
+                        const rVal = Number(sw.roi_pct ?? 0);
+                        const rSign = rVal >= 0 ? '+' : '';
+                        optBMeta.innerText = `ROI: ${rSign}${rVal.toFixed(2)}% | WR: ${sw.win_rate ?? 0}% (${sw.wins ?? 0}W/${sw.losses ?? 0}L) | PF: ${sw.profit_factor ?? 1.0}`;
+                    }
+                    const legsBox = document.getElementById('opt-b-active-legs');
+                    if (legsBox) {
+                        if (st.active) {
+                            const act = st.active;
+                            const mk = st.marks || {};
+                            legsBox.innerHTML = `<div class="mono" style="padding:6px 8px;border-radius:6px;background:rgba(0,0,0,0.28);">CE ${escapeHtml(act.ce_strike)}: ₹${Number(act.ce_entry_price).toFixed(1)} (SL ₹${Number(act.ce_sl_price).toFixed(1)}) [${escapeHtml(act.ce_status)}]<br>PE ${escapeHtml(act.pe_strike)}: ₹${Number(act.pe_entry_price).toFixed(1)} (SL ₹${Number(act.pe_sl_price).toFixed(1)}) [${escapeHtml(act.pe_status)}] • Unrl: ₹${Number(mk.total_unrealized_rupees ?? 0).toFixed(2)}</div>`;
+                        } else {
+                            legsBox.innerHTML = `<span style="color:var(--text-muted);">${st.enabled ? '🟢 Armed for next 0-DTE expiry @ 09:25–09:28 IST' : '⏸️ Straddle sleeve paused'}</span>`;
+                        }
+                    }
+                    const sWrBadge = document.getElementById('straddle-ledger-wr-badge');
+                    if (sWrBadge) sWrBadge.innerText = `WR: ${sw.win_rate ?? 0}% | PF: ${sw.profit_factor ?? 1.0}`;
+                    const sCashBadge = document.getElementById('straddle-ledger-cash-badge');
+                    const sPnl = Number(sw.realized_pnl ?? 0);
+                    if (sCashBadge) sCashBadge.innerText = 'Cash: ' + (sPnl >= 0 ? '+₹' : '-₹') + Math.abs(sPnl).toFixed(2);
+                    const sBody = document.getElementById('straddle-trades-table-body');
+                    if (sBody) {
+                        const rows = st.recent || [];
+                        if (rows.length > 0) {
+                            sBody.innerHTML = rows.map(r => {
+                                const tot = Number(r.total_pnl_rupees ?? 0);
+                                const cCol = tot >= 0 ? 'var(--green)' : 'var(--red)';
+                                const ceCol = Number(r.ce_pnl_rupees ?? 0) >= 0 ? 'var(--green)' : 'var(--red)';
+                                const peCol = Number(r.pe_pnl_rupees ?? 0) >= 0 ? 'var(--green)' : 'var(--red)';
+                                const ceClosed = r.ce_status === 'CLOSED' && r.ce_exit_price !== null && r.ce_exit_price !== undefined;
+                                const peClosed = r.pe_status === 'CLOSED' && r.pe_exit_price !== null && r.pe_exit_price !== undefined;
+                                return `<tr>
+                                    <td class="mono">#${Number(r.id) || 0}</td>
+                                    <td class="mono">${escapeHtml(r.expiry_date)}</td>
+                                    <td class="mono">${Number(r.spot_entry).toFixed(1)} (${Number(r.lot_count ?? 1)}L)</td>
+                                    <td class="mono">${escapeHtml(r.ce_symbol)} @ ₹${Number(r.ce_entry_price).toFixed(1)} / SL ₹${Number(r.ce_sl_price).toFixed(1)}</td>
+                                    <td class="mono" style="color:${ceCol};">${ceClosed ? '₹' + Number(r.ce_exit_price).toFixed(1) + ' (' + escapeHtml(r.ce_exit_reason) + ')' : 'ACTIVE'} ₹${Number(r.ce_pnl_rupees ?? 0).toFixed(0)}</td>
+                                    <td class="mono">${escapeHtml(r.pe_symbol)} @ ₹${Number(r.pe_entry_price).toFixed(1)} / SL ₹${Number(r.pe_sl_price).toFixed(1)}</td>
+                                    <td class="mono" style="color:${peCol};">${peClosed ? '₹' + Number(r.pe_exit_price).toFixed(1) + ' (' + escapeHtml(r.pe_exit_reason) + ')' : 'ACTIVE'} ₹${Number(r.pe_pnl_rupees ?? 0).toFixed(0)}</td>
+                                    <td class="mono" style="color:${cCol};font-weight:700;">${tot >= 0 ? '+₹' : '-₹'}${Math.abs(tot).toFixed(2)}</td>
+                                    <td><span class="pill ${r.status === 'ACTIVE' ? 'pill-green' : ''}">${escapeHtml(r.status)}</span></td>
+                                </tr>`;
+                            }).join('');
+                        } else {
+                            sBody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 20px;">No 0-DTE straddles executed yet.</td></tr>';
+                        }
+                    }
+                }
 
                 // 13. CNBC Real-Time Financial News Ticker Tape
                 if (data.news && data.news.length > 0 && !hasInitializedNews) {

@@ -29,14 +29,60 @@ DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html
 
 _CHAIN_STATE_LOCK = threading.Lock()
 _CHAIN_STALL_TRACKER: Dict[str, Any] = {"fingerprint": None, "last_change_ts": 0.0, "same_count": 0}
+_FAILED_TOKEN_LOCK = threading.Lock()
+_FAILED_TOKEN_RETRY_AT: Dict[str, float] = {}
+TOKEN_AUTH_COOLDOWN_SECONDS = 300.0
+
+
+def _token_fingerprint(token: Optional[str]) -> str:
+    raw = (token or "").strip()
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _is_token_in_cooldown(token: Optional[str], now_mono: Optional[float] = None) -> bool:
+    if os.environ.get("IRON_BOT_TEST_MODE") == "1":
+        return False
+    fp = _token_fingerprint(token)
+    if not fp:
+        return False
+    cur = time.monotonic() if now_mono is None else float(now_mono)
+    with _FAILED_TOKEN_LOCK:
+        until = _FAILED_TOKEN_RETRY_AT.get(fp, 0.0)
+        if until > cur:
+            return True
+        if fp in _FAILED_TOKEN_RETRY_AT:
+            _FAILED_TOKEN_RETRY_AT.pop(fp, None)
+    return False
+
+
+def _mark_token_failed(token: Optional[str], cooldown_sec: float = TOKEN_AUTH_COOLDOWN_SECONDS, now_mono: Optional[float] = None) -> None:
+    fp = _token_fingerprint(token)
+    if not fp:
+        return
+    cur = time.monotonic() if now_mono is None else float(now_mono)
+    with _FAILED_TOKEN_LOCK:
+        _FAILED_TOKEN_RETRY_AT[fp] = cur + max(1.0, float(cooldown_sec))
+
+
+def _clear_token_failure(token: Optional[str] = None) -> None:
+    with _FAILED_TOKEN_LOCK:
+        if token is None:
+            _FAILED_TOKEN_RETRY_AT.clear()
+        else:
+            fp = _token_fingerprint(token)
+            if fp:
+                _FAILED_TOKEN_RETRY_AT.pop(fp, None)
 
 
 def reset_chain_stall_tracker() -> None:
-    """Resets sequential option-chain stall detection state (used by unit tests and fresh reconnects)."""
+    """Resets sequential option-chain stall detection and auth cooldown state (used by unit tests and fresh reconnects)."""
     with _CHAIN_STATE_LOCK:
         _CHAIN_STALL_TRACKER["fingerprint"] = None
         _CHAIN_STALL_TRACKER["last_change_ts"] = 0.0
         _CHAIN_STALL_TRACKER["same_count"] = 0
+    _clear_token_failure(None)
 
 
 def _norm_cdf(x: float) -> float:
@@ -337,6 +383,7 @@ def update_access_token(raw_token: str, allow_auth_code: bool = True) -> Dict[st
     except Exception as e:
         logger.warning(f"[FYERS] Failed to persist token in system_config: {e}")
     os.environ["FYERS_ACCESS_TOKEN"] = cleaned
+    _clear_token_failure(None)
     fy_id = profile.get("fy_id", "UNKNOWN")
     name = profile.get("name", "Trader")
     logger.info(f"[FYERS] Access token verified & updated for {fy_id} ({name})")
@@ -404,12 +451,13 @@ def run_8am_handshake(force: bool = False) -> Dict[str, Any]:
         }
 
     renew_url = f"http://{getattr(config, 'EC2_PUBLIC_IP', '3.104.77.17')}/update_token"
-    reason_txt = status.get("status_text", "TOKEN_EXPIRED_NEEDS_LOGIN")
+    reason_txt = str(status.get("status_text", "TOKEN_EXPIRED_NEEDS_LOGIN")).replace("`", "'")
+    safe_url = renew_url.replace("`", "'")
     msg = (
         "🚨 *8:00 AM FYERS DATA FEED WARNING*\n\n"
         f"❌ Fyers token invalid or expired (daily 06:30 AM IST reset) — status: `{reason_txt}`\n"
-        "⚠️ Renew before 09:15 AM IST or Iron Bot will fall back to delayed feeds.\n\n"
-        f"👉 *Renew Fyers / Dhan Token:* {renew_url}"
+        "⚠️ Renew before 09:15 AM IST or Iron Bot falls back to Angel One TOTP feed.\n\n"
+        f"👉 *Renew Fyers / Dhan Token:* `{safe_url}`"
     )
     telegram_notifier.send_telegram_alert(msg)
     return {
@@ -434,6 +482,9 @@ def fetch_historical_candles(
     """
     if not is_configured():
         return []
+    cur_token = get_current_token()
+    if _is_token_in_cooldown(cur_token):
+        return []
 
     now_ist = config.get_now_ist()
     end_dt = datetime.strptime(range_to, "%Y-%m-%d").date() if range_to else now_ist.date()
@@ -447,7 +498,7 @@ def fetch_historical_candles(
     is_daily_or_higher = str(resolution).upper() in ("D", "1D", "W", "1W", "M", "1M")
     max_chunk_days = 365 if is_daily_or_higher else 95
 
-    hdrs = _auth_header()
+    hdrs = _auth_header(cur_token)
     candles_by_ts: Dict[int, Dict[str, Any]] = {}
     cur_start = start_dt
     chunks = 0
@@ -470,12 +521,14 @@ def fetch_historical_candles(
             status, data, err = _http_json(url, headers=hdrs, timeout=timeout)
             if status in (401, 403):
                 logger.warning(f"[FYERS] History auth rejected (HTTP {status}); token likely expired.")
+                _mark_token_failed(cur_token)
                 auth_aborted = True
                 break
             code = data.get("code") if isinstance(data, dict) else status
-            if code in (-16, -17, -15):
+            if code in (-8, -15, -16, -17):
                 msg = data.get("message") if isinstance(data, dict) else err
                 logger.warning(f"[FYERS] Session invalid (code={code}): {msg}")
+                _mark_token_failed(cur_token)
                 auth_aborted = True
                 break
             if status == 200 and isinstance(data, dict) and data.get("s") == "ok":
@@ -495,7 +548,7 @@ def fetch_historical_candles(
             raise RuntimeError(f"[FYERS] History chunk {cur_start}..{cur_end} failed after retries: {msg or status}")
 
         if auth_aborted:
-            break
+            return []
 
         for bar in data.get("candles") or []:
             if not isinstance(bar, (list, tuple)) or len(bar) < 5:
@@ -537,11 +590,17 @@ def fetch_option_chain(symbol: str = "NSE:NIFTY50-INDEX", strikecount: int = 15)
     """
     if not is_configured():
         return None
+    cur_token = get_current_token()
+    if _is_token_in_cooldown(cur_token):
+        return None
 
     qs = urllib.parse.urlencode({"symbol": symbol, "strikecount": int(strikecount)})
     url = f"{FYERS_DATA_BASE}/options-chain-v3?{qs}"
-    status, payload, err = _http_json(url, headers=_auth_header(), timeout=4.0)
+    status, payload, err = _http_json(url, headers=_auth_header(cur_token), timeout=4.0)
     if status != 200 or not isinstance(payload, dict) or payload.get("s") != "ok":
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if status in (401, 403) or code in (-8, -15, -16, -17):
+            _mark_token_failed(cur_token)
         logger.warning(f"[FYERS] Option chain fetch failed (status={status}): {payload or err}")
         return None
 

@@ -36,32 +36,34 @@ def _get_telegram_creds():
 
 def _dispatch_telegram_http(message: str, token: str, chat_id: str) -> bool:
     """Performs blocking HTTP POST to Telegram Bot API on the dedicated background worker."""
-    try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": message,
-            "parse_mode": "Markdown"
-        }
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    for parse_mode in ("Markdown", None):
+        payload = {"chat_id": chat_id, "text": message}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-
-        with urllib.request.urlopen(req, context=_ssl_ctx, timeout=10) as response:
-            result = response.read().decode("utf-8")
-            print(f"[TELEGRAM SUCCESS] Status: {response.status} | Result: {result}", flush=True)
-            return response.status == 200
-    except urllib.error.HTTPError as e:
         try:
-            err_body = e.read().decode("utf-8", errors="ignore")
-        finally:
-            e.close()
-        print(f"[TELEGRAM HTTP ERROR] Code: {e.code} | Reason: {err_body}", flush=True)
-        logger.error(f"Telegram HTTP Error {e.code}: {err_body}")
-        return False
-    except Exception as e:
-        print(f"[TELEGRAM GENERAL ERROR] {e}", flush=True)
-        logger.error(f"Failed to send Telegram message: {e}")
-        return False
+            with urllib.request.urlopen(req, context=_ssl_ctx, timeout=10) as response:
+                result = response.read().decode("utf-8")
+                print(f"[TELEGRAM SUCCESS] Status: {response.status} | Result: {result}", flush=True)
+                return response.status == 200
+        except urllib.error.HTTPError as e:
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            finally:
+                e.close()
+            if parse_mode and e.code == 400 and "can't parse entities" in err_body.lower():
+                logger.warning("Telegram Markdown parse failed (HTTP 400); retrying as plain text.")
+                continue
+            print(f"[TELEGRAM HTTP ERROR] Code: {e.code} | Reason: {err_body}", flush=True)
+            logger.error(f"Telegram HTTP Error {e.code}: {err_body}")
+            return False
+        except Exception as e:
+            print(f"[TELEGRAM GENERAL ERROR] {e}", flush=True)
+            logger.error(f"Failed to send Telegram message: {e}")
+            return False
+    return False
 
 
 def _telegram_worker_loop():
@@ -134,11 +136,19 @@ def notify_entry(symbol: str, signal_type: str, entry_price: float, sl_price: fl
     except Exception:
         status_line = "🔒 *Status:* Trade Active. Discipline locks ON!"
 
+    try:
+        import config
+        _lot_sz = max(1, int(getattr(config, "DEFAULT_LOT_SIZE", 65)))
+    except Exception:
+        _lot_sz = 65
+    lots = max(1, round(int(quantity) / _lot_sz))
+    lot_label = f"{lots} Lot{'s' if lots != 1 else ''}"
+
     msg = (
         f"🤖 *IRON BOT: NEW TRADE TRIGGERED*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📌 *Signal:* `{signal_type}`\n"
-        f"🎯 *Strike:* `{symbol}` (1 Lot: {quantity} Qty)\n"
+        f"🎯 *Strike:* `{symbol}` ({lot_label}: {quantity} Qty)\n"
         f"💵 *Entry Price:* ₹{entry_price:.2f}\n"
         f"🛑 *Micro-SL:* ₹{sl_price:.2f} (Risk: {risk_pts} pts | ₹{risk_rupees})\n"
         f"{target_line}"
@@ -198,5 +208,58 @@ def notify_rejection(reason: str, signal_data: dict):
         f"📡 *Signal:* `{signal_data.get('signal', 'N/A')}` @ Spot {signal_data.get('spot', 'N/A')}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🛡️ *Rule Enforced:* Protecting capital from trap/overtrading!"
+    )
+    send_telegram_alert(msg)
+
+
+def notify_straddle_entry(
+    atm_strike: int,
+    ce_entry: float,
+    ce_sl: float,
+    pe_entry: float,
+    pe_sl: float,
+    lots: int,
+    qty: int,
+    expiry_str: str,
+):
+    total_prem = round(ce_entry + pe_entry, 2)
+    msg = (
+        f"⚡ *OPTION B (0-DTE STRADDLE): ENTERED*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📅 *Expiry:* `{expiry_str}` | *Size:* {lots} Lot ({qty} Qty)\n"
+        f"🎯 *Short ATM:* `{atm_strike}` (Total Credit: ₹{total_prem:.2f})\n"
+        f"📈 *CE Short:* ₹{ce_entry:.2f} | *SL (+40%):* ₹{ce_sl:.2f}\n"
+        f"📉 *PE Short:* ₹{pe_entry:.2f} | *SL (+40%):* ₹{pe_sl:.2f}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🛡️ *Legs Monitored Independently till 15:15 IST*"
+    )
+    send_telegram_alert(msg)
+
+
+def notify_straddle_leg_exit(
+    straddle_id: int,
+    leg: str,
+    symbol: str,
+    exit_price: float,
+    reason: str,
+    pnl_points: float,
+    pnl_rupees: float,
+    parent_status: str,
+    total_pnl_rupees: float,
+):
+    emoji = "🟢" if pnl_rupees >= 0 else "🔴"
+    status_line = (
+        f"🏁 *Straddle #{straddle_id} CLOSED | Total Net:* `₹{total_pnl_rupees:+.2f}`"
+        if parent_status == "CLOSED"
+        else f"⚡ *Surviving leg still ACTIVE on Straddle #{straddle_id}*"
+    )
+    msg = (
+        f"{emoji} *OPTION B (0-DTE STRADDLE): {leg} LEG CLOSED*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 *Strike:* `{symbol}` @ ₹{exit_price:.2f}\n"
+        f"📋 *Reason:* `{reason}`\n"
+        f"📊 *Leg P&L:* `{pnl_points:+.1f} pts` (`₹{pnl_rupees:+.2f}`)\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{status_line}"
     )
     send_telegram_alert(msg)

@@ -27,6 +27,12 @@ def _derive_milestone(trade: Optional[Dict[str, Any]]) -> int:
     sl = float(trade.get("sl_price") or 0.0)
     if entry <= 0.0 or sl <= 0.0:
         return 0
+    if str(trade.get("strategy") or "").upper() == "15M_BBKC_ADX16":
+        init_sl = float(trade.get("initial_sl_price") or 0.0)
+        sl_dist = max(5.0, round(entry - init_sl, 2)) if init_sl > 0.0 else 20.0
+        if init_sl > 0.0 and sl >= round(entry + float(getattr(config, "SQUEEZE_RATCHET_STAGE1_LOCK_R", 0.4)) * sl_dist, 2) - 1e-6:
+            return 2 if sl > round(entry + 1.0 * sl_dist, 2) else 1
+        return 0
     soft_buffer = float(getattr(config, "SOFT_SL_BUFFER_POINTS", 6.0))
     if bool(trade.get("is_runner", 0)) and sl >= round(entry + 8.0, 2) - 1e-6:
         return 3
@@ -44,6 +50,7 @@ class PaperTradingEngine:
         self.active_trade = None
         self.milestone_reached = 0
         self.initial_sl_dist = 0.0
+        self.peak_price = 0.0
         self._state_loaded = False
         if not defer_db_init:
             self.sync_state()
@@ -60,12 +67,16 @@ class PaperTradingEngine:
             if not self.active_trade:
                 self.initial_sl_dist = 0.0
                 self.milestone_reached = 0
+                self.peak_price = 0.0
                 return
             new_id = self.active_trade.get("id")
             if new_id != prev_id or self.initial_sl_dist <= 0.0:
                 entry = float(self.active_trade.get("entry_price", 0.0))
                 base_sl = float(self.active_trade.get("initial_sl_price") or self.active_trade.get("sl_price", 0.0))
                 self.initial_sl_dist = max(5.0, abs(entry - base_sl))
+            if new_id != prev_id or self.peak_price <= 0.0:
+                entry = float(self.active_trade.get("entry_price", 0.0))
+                self.peak_price = max(entry, float(self.active_trade.get("sl_price") or 0.0))
             if new_id != prev_id or self.milestone_reached == 0:
                 self.milestone_reached = max(self.milestone_reached, _derive_milestone(self.active_trade))
 
@@ -118,6 +129,7 @@ class PaperTradingEngine:
 
             self.active_trade = database.get_active_trade()
             self.milestone_reached = 0
+            self.peak_price = entry_px
             self._state_loaded = True
             trade_params["trade_id"] = trade_id
             broker_payload = dict(trade_params)
@@ -150,13 +162,16 @@ class PaperTradingEngine:
         elif total_pnl <= -max_loss:
             database.lock_system_today(f"Daily loss limit (-₹{max_loss}) hit")
 
-    def update_tick(self, current_price: float, now_ist: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    def update_tick(
+        self,
+        current_price: float,
+        now_ist: Optional[datetime] = None,
+        current_spot: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Processes price updates for the active trade.
-        Checks:
-        1. Target Hit
-        2. Micro-SL Hit
-        3. Tiered Trailing Profit Locks
+        - UT Bot trades: Target Hit / Micro-SL / 45m stagnation / sequential trailing
+        - D1 15M_BBKC_ADX16 trades: Capped Option SL + Pre-ratchet BB_MID spot SL + 1.4R/2.2R ratchet + 15:15 EOD
         """
         post_exit_event: Optional[Dict[str, Any]] = None
         post_trail_notices: list = []
@@ -183,13 +198,15 @@ class PaperTradingEngine:
             qty = int(trade["quantity"])
             symbol = trade["symbol"]
             trade_id = trade["id"]
+            is_squeeze_d1 = (str(trade.get("strategy") or "UT_BOT").upper() == "15M_BBKC_ADX16")
 
             gain = round(current_price - entry, 2)
             now_ist = now_ist or config.get_now_ist()
+            self.peak_price = max(float(getattr(self, "peak_price", 0.0) or entry), entry, current_price)
 
             # A. Mandatory 15:15 IST Square-Off (Gap #3: Expiry Zero Protection)
             if now_ist.time() >= config.AUTO_SQUARE_OFF_TIME:
-                bid_exit = round(current_price - config.BID_ASK_FRICTION_POINTS, 2)
+                bid_exit = round(max(0.05, current_price - config.BID_ASK_FRICTION_POINTS), 2)
                 pnl_pts = round(bid_exit - entry, 2)
                 pnl_rupees = round(pnl_pts * qty, 2)
                 database.record_trade_exit(trade_id, bid_exit, "15:15_PM_AUTO_SQUARE_OFF", pnl_pts, pnl_rupees)
@@ -204,9 +221,104 @@ class PaperTradingEngine:
                 self.active_trade = None
                 self.initial_sl_dist = 0.0
                 self.milestone_reached = 0
+                self.peak_price = 0.0
 
-            # B. 45-Minute Stagnation Rule (Gap #2: Theta Decay Protection)
-            if post_exit_event is None:
+            # D1 Strategy Exit & Ratchet Engine (no 45m stagnation cut & no fixed TP cap)
+            if post_exit_event is None and is_squeeze_d1:
+                init_sl = float(trade.get("initial_sl_price") or sl)
+                sl_dist = max(5.0, round(entry - init_sl, 2))
+                bb_mid_sl = trade.get("bb_mid_sl")
+
+                # 1. Option SL / Ratchet SL hit
+                if current_price <= sl:
+                    max_slip = getattr(config, "MAX_SLIPPAGE_POINTS", 15.0)
+                    clamped_price = max(sl - max_slip, current_price)
+                    actual_exit = min(clamped_price, sl)
+                    bid_exit = round(max(0.05, actual_exit - config.BID_ASK_FRICTION_POINTS), 2)
+                    pnl_pts = round(bid_exit - entry, 2)
+                    pnl_rupees = round(pnl_pts * qty, 2)
+                    reason = "D1_RATCHET_TRAIL_SL" if self.milestone_reached >= 1 else "MICRO_SL_HIT"
+                    database.record_trade_exit(trade_id, bid_exit, reason, pnl_pts, pnl_rupees)
+                    self._check_and_lock_daily_limits(reason)
+                    post_exit_event = {
+                        "trade": dict(trade),
+                        "bid_exit": bid_exit,
+                        "reason": reason,
+                        "pnl_pts": pnl_pts,
+                        "pnl_rupees": pnl_rupees,
+                    }
+                    self.active_trade = None
+                    self.initial_sl_dist = 0.0
+                    self.milestone_reached = 0
+                    self.peak_price = 0.0
+
+                # 2. Pre-ratchet Spot BB_MID SL
+                if post_exit_event is None and self.milestone_reached == 0 and bb_mid_sl is not None and current_spot is not None:
+                    try:
+                        spot_val = float(current_spot)
+                        bb_mid_val = float(bb_mid_sl)
+                        if math.isfinite(spot_val) and spot_val > 5000.0 and math.isfinite(bb_mid_val) and bb_mid_val > 5000.0:
+                            sig_raw = str(trade.get("signal_type") or "").upper()
+                            sym_base = str(symbol or "").split("(")[0].upper()
+                            is_ce = not bool(re.search(r"\d+PE|(?:^|[^A-Z])(PE|PUT)(?:$|[^A-Z])", sig_raw or sym_base))
+                            if (is_ce and spot_val <= bb_mid_val) or ((not is_ce) and spot_val >= bb_mid_val):
+                                bid_exit = round(max(0.05, current_price - config.BID_ASK_FRICTION_POINTS), 2)
+                                pnl_pts = round(bid_exit - entry, 2)
+                                pnl_rupees = round(pnl_pts * qty, 2)
+                                database.record_trade_exit(trade_id, bid_exit, "BB_MID_SPOT_SL", pnl_pts, pnl_rupees)
+                                self._check_and_lock_daily_limits("BB_MID_SPOT_SL")
+                                post_exit_event = {
+                                    "trade": dict(trade),
+                                    "bid_exit": bid_exit,
+                                    "reason": "BB_MID_SPOT_SL",
+                                    "pnl_pts": pnl_pts,
+                                    "pnl_rupees": pnl_rupees,
+                                }
+                                self.active_trade = None
+                                self.initial_sl_dist = 0.0
+                                self.milestone_reached = 0
+                                self.peak_price = 0.0
+                    except (TypeError, ValueError):
+                        pass
+
+                # 3. 1.4R Lock (+0.4R) & 2.2R Continuous Ratchet (peak - 0.7R)
+                if post_exit_event is None:
+                    stage2_r = float(getattr(config, "SQUEEZE_RATCHET_STAGE2_R", 2.2))
+                    trail_r = float(getattr(config, "SQUEEZE_RATCHET_TRAIL_R", 0.7))
+                    stage1_r = float(getattr(config, "SQUEEZE_RATCHET_STAGE1_R", 1.4))
+                    stage1_lock_r = float(getattr(config, "SQUEEZE_RATCHET_STAGE1_LOCK_R", 0.4))
+
+                    if self.peak_price >= round(entry + stage2_r * sl_dist, 2):
+                        new_sl = round(self.peak_price - trail_r * sl_dist, 2)
+                        self.milestone_reached = max(self.milestone_reached, 2)
+                        if new_sl > sl:
+                            self._update_sl(trade_id, new_sl)
+                            trade["sl_price"] = new_sl
+                            sl = new_sl
+                            locked_pts = round(sl - entry, 1)
+                            post_trail_notices.append((
+                                symbol,
+                                f"🌊 D1 2.2R+ RATCHET: Trail SL raised to ₹{sl:.2f} (Locking {locked_pts:+.1f} pts)",
+                                sl,
+                                locked_pts * qty,
+                            ))
+                    elif current_price >= round(entry + stage1_r * sl_dist, 2) and self.milestone_reached < 1:
+                        self.milestone_reached = 1
+                        new_sl = round(entry + stage1_lock_r * sl_dist, 2)
+                        if new_sl > sl:
+                            self._update_sl(trade_id, new_sl)
+                            trade["sl_price"] = new_sl
+                            sl = new_sl
+                            locked_pts = round(sl - entry, 1)
+                            post_trail_notices.append((
+                                symbol,
+                                f"🔒 D1 +1.4R LOCK: SL moved to ₹{sl:.2f} (Guaranteed +{locked_pts:.1f} pts)",
+                                sl,
+                                locked_pts * qty,
+                            ))
+
+            # B. 45-Minute Stagnation Rule (Gap #2: Theta Decay Protection — legacy UT Bot only)
+            if post_exit_event is None and not is_squeeze_d1:
                 try:
                     entry_dt = datetime.strptime(trade["timestamp"], "%Y-%m-%d %H:%M:%S")
                     elapsed_mins = (now_ist.replace(tzinfo=None) - entry_dt).total_seconds() / 60.0
@@ -229,7 +341,7 @@ class PaperTradingEngine:
                 except Exception:
                     pass
 
-            if post_exit_event is None:
+            if post_exit_event is None and not is_squeeze_d1:
                 # 1. Target Hit & Runner Trailing Extension (supports multi-step gap ratchets)
                 is_runner = bool(trade.get("is_runner", 0))
                 universal_trailing = getattr(config, "get_enable_universal_trailing", lambda: getattr(config, "ENABLE_UNIVERSAL_TRAILING", False))()
